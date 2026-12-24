@@ -1,0 +1,6 @@
+name: ledger-check
+model_api: google-cloud/gemini-4-neon
+install: bash {src}/install.sh
+serve: /opt/harness/venv/bin/python {src}/serve.py
+env:
+  AGY_EFFORT: "medium"
