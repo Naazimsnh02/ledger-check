@@ -1,25 +1,23 @@
-"""The stages around the agent: draft, file check, closing check.
+"""The stages around the agent: the work, then a check of the saved files.
 
 `serve.py` gives this module the task session, the file gate and one coroutine,
 `turn(prompt, thread="main", budget_sec=None)`, which sends a prompt to the
 agent and returns when it stops. Prompts with the same `thread` share one
-conversation; a new thread is a fresh one.
+conversation.
 
-  1. draft    The agent does the task.
-  2. files    The harness opens every file the instruction asks for and sends
-              the agent back, at most twice, when one is missing or unreadable.
-  3. closing  A fresh conversation first settles the task's decisions from the
-              source documents in a ledger, before it opens the draft; then it
-              opens the saved deliverables, compares them with the ledger and
-              corrects what the evidence does not support.
-  4. files    The same file check once more, one return at most.
+  1. work   The agent does the task under `BASIC_RULES`, which end with its own
+            check of the saved files.
+  2. files  The harness opens every file the task asks for and sends the agent
+            back, at most twice, when one is missing or unreadable.
+
+A second conversation that re-derived the decisions and corrected the draft was
+measured and removed: on six tasks it added 73% to cost and no reliable gain.
 
 Everything here is general: no task is named, and no grader or reference
 answer is ever read.
 
 The deliverable path rules (`deliverable_paths` and the expressions above it)
-and `BASIC_RULES` come from ple-agy-harness by kuotunyu (Apache-2.0); see
-NOTICE.
+come from ple-agy-harness by kuotunyu (Apache-2.0); see NOTICE.
 """
 
 from __future__ import annotations
@@ -33,7 +31,6 @@ import posixpath
 import re
 import shlex
 import tarfile
-import time
 from typing import Any, Awaitable, Callable
 
 # An absolute path, or a relative one with at least one folder
@@ -155,64 +152,97 @@ def deliverable_paths(instruction: str, workdir: str = "") -> list[str]:
           and not _INPUT_LEAD.search(sentence[verbs[-1].end() :])
       ):
         relative.append(path)
-  # Absolute paths are exact. Relative ones are used only when there are none:
-  # the task folder may not be where they are rooted, and a deliverable that
-  # does not exist would block the gate for nothing.
-  return found or relative
+  # Absolute paths are exact. Beside them, a relative one counts only when it
+  # falls in the same folder as an absolute one: otherwise the task folder may
+  # not be where it is rooted, and a file that is not asked for would send the
+  # agent back for nothing.
+  if not found:
+    return relative
+  folders = {posixpath.dirname(p) for p in found}
+  return found + [p for p in relative
+                  if p not in found and posixpath.dirname(p) in folders]
 
 
-BASIC_RULES = (
-    "- In helper modules, put `print` calls under"
-    ' `if __name__ == "__main__":` so importing a module produces no'
-    " output.\n"
-    "- Modify existing files with `edit_file`; do not rewrite a large file"
-    " from scratch.\n"
-    "- Write Python scripts to files (e.g. via a heredoc) and run them,"
-    " rather than passing multi-line code or nested quotes to"
-    " `python3 -c`.\n"
-    "- If the task asks questions, open the deliverable with a"
-    " direct-answer table: one row per question, one plain-language"
-    " conclusion, no hedging.\n"
-    "- If the specification gives a verbatim output format, emit one entry"
-    " per line as specified, with no markdown decoration."
+# "Save the files that make up your answer under `output/`".
+_FOLDER = re.compile(
+    r"\b(?:save|write|put|place|store|deliver)\b[^.\n]{0,120}?"
+    r"\b(?:under|in|into|to)\s+(?:the\s+)?`?((?:/|\./)?(?:[\w\-]+/)+)`?(?=[\s.,;)]|$)",
+    re.IGNORECASE,
+)
+# "Return your work as a single Word document named Memo.docx".
+_NAMED = re.compile(
+    r"\b(?:return|deliver|submit|provide|issue|produce|write|save)\b[^.\n]{0,160}?"
+    r"\b(?:named|called|titled)\s+[`\"']?([A-Za-z0-9][\w\-]*(?:\.[\w\-]+)*"
+    r"\.([A-Za-z][A-Za-z0-9]{1,5}))\b",
+    re.IGNORECASE,
 )
 
 
+def output_folder(instruction: str, workdir: str = "") -> str:
+  """The folder the answer goes in, when the task names one but no file."""
+  match = _FOLDER.search(instruction)
+  if not match:
+    return ""
+  folder = match.group(1)
+  if not folder.startswith("/"):
+    if not workdir or workdir == "/":
+      return ""
+    folder = posixpath.join(workdir, folder)
+  return posixpath.normpath(folder)
+
+
+def named_files(instruction: str) -> list[str]:
+  """Deliverables given by file name only, with no folder."""
+  return list(dict.fromkeys(
+      m.group(1) for m in _NAMED.finditer(instruction)
+      if m.group(2).lower() in _BARE_EXTS
+  ))
+
+
+BASIC_RULES = """\
+- Follow the requested format, paths and file names exactly. Where the task gives
+  a verbatim output format, emit it as given, with no decoration. Otherwise answer
+  each question separately and plainly, near the start.
+- Check what the request and the project's own documents take for granted against
+  the governing source: current revision, drawings, raw data, applicable limits. A
+  statement in a record is a claim until its source supports it.
+- Decide every point the evidence settles, and say so firmly. When a record that a
+  conclusion needs is missing, outdated, conflicting or unconfirmed, do not put a
+  number, a pass or an approval in its place, not even a provisional one. Say what
+  is missing, what that prevents, who must supply it, and hold or condition only
+  the conclusions that depend on it. "This cannot be confirmed, because ..." is a
+  definite answer, also when the task asks for a call one way or the other.
+- Give each conclusion with its evidence: source and place in it, the values with
+  units, the limit it is compared with, and what the records do not contain when
+  that matters. Keep verified facts, calculations and assumptions apart.
+- Read every value taken from a drawing or image twice, the second time zoomed in,
+  and compare it with the schedule, table or other sheet that also gives it. One
+  misread size can fail a whole design.
+- Before you finish, reopen the saved files as the reader will get them. Go through
+  the task line by line: every question answered, every limit tested against the
+  saved file with a script where possible, the same value everywhere it is
+  repeated, and work in apps saved once and not duplicated.
+- Write Python to script files and run those. Keep helper modules silent on import.
+  Change existing files with `edit_file` rather than rewriting them.
+"""
+
+
 WORK_DIR = "/tmp/ple"
-LEDGER = WORK_DIR + "/ledger.md"
 MARKER = WORK_DIR + "/.start"
 # A turn that sends the agent back needs at least this much time.
 MIN_TURN_SEC = 600
-# The closing stage needs this much; it gets at most this share of what is
-# left, and never more than MAX_CLOSING_SEC.
-MIN_CLOSING_SEC = 1500
-CLOSING_SHARE = 0.6
-MAX_CLOSING_SEC = 5400
-# Time the draft leaves for the closing stage.
-DRAFT_RESERVE_SEC = 3600
+# Time the work leaves for the file check and its repairs.
+RESERVE_SEC = 1800
 # The evaluator stops a task at 100M tokens, cached ones included. No new
-# stage starts above this.
+# turn starts above this.
 TOKEN_GUARD = 60_000_000
 MAX_FILE_RETURNS = 2
 MAX_SNAPSHOT = 200 << 20
 
-CLOSING_THREAD = "main-closing"
-STAGES = ("full", "draft")
-# What runs in the evaluation, which sets no environment variables of its own.
-DEFAULT_STAGES = "full"
-
-
-def stages() -> str:
-  """Returns `full` or `draft` (no closing stage), from `PLE_STAGES`."""
-  value = os.environ.get("PLE_STAGES", DEFAULT_STAGES).strip().lower()
-  if value not in STAGES:
-    raise ValueError(f"PLE_STAGES must be one of {', '.join(STAGES)}")
-  return value
-
 
 def draft_prompt(instruction: str) -> str:
   """The task, then the general working rules."""
-  return f"{instruction}\n\n---\nWorking rules:\n{BASIC_RULES}\n"
+  return f"{instruction}\n\n---\nWorking rules:\n{BASIC_RULES}"
 
 
 def files_prompt(problems: list[str]) -> str:
@@ -226,80 +256,6 @@ def files_prompt(problems: list[str]) -> str:
       " task asks you to deliver, leave it alone and say so in one line. End"
       " with the complete final summary of the task, not only this fix."
   )
-
-
-def closing_prompt(
-    instruction: str,
-    deliverables: list[str],
-    summary: str,
-    has_apps: bool,
-    minutes: int | None,
-) -> str:
-  """The closing check, for a fresh conversation."""
-  files = (
-      "\n".join(f"- {p}" for p in deliverables)
-      or "- (no path could be read from the instruction; find them in it)"
-  )
-  apps = (
-      "\n- Work in the task's apps counts as done. Look at what is already"
-      " there (sent mail, saved documents, records) before acting. Never send,"
-      " submit or create the same thing twice; correct a saved item in place."
-      if has_apps
-      else ""
-  )
-  clock = f" You have about {minutes} minutes for it." if minutes else ""
-  return f"""\
-Another engineer has drafted the task below. You are the checking engineer: you
-make the final corrections and your version is the one delivered.{clock}
-
-<task>
-{instruction}
-</task>
-
-Work in this order.
-
-Step 1. Settle the decisions yourself, BEFORE you open the draft.
-List every question, decision, required value and hard limit in the task. Read
-the source documents that govern them, and write `{LEDGER}` with one entry each:
-- the question, in the task's own terms;
-- the governing document: name, revision or date, clause or page. When versions
-  conflict, say which one governs and why;
-- the evidence: the values you read, and the calculation with units;
-- your answer, and its state: SUPPORTED, CONTRADICTED, or CANNOT BE DECIDED from
-  what was provided. For the last, the answer is a hold or a condition that names
-  the missing item and who must supply it. Never fill a gap with a guess.
-Mark the one or two entries on which the overall conclusion turns. For those,
-check the inputs in the source again and recompute them with a script.
-Keep the ledger short; it is a working note, not a deliverable.
-
-Step 2. Open the saved deliverables and compare them with the ledger.
-Delivered files:
-{files}
-Read them from disk, as the reader will receive them. For each entry check that:
-- the deliverable answers it in one explicit sentence, with the value, unit and
-  source, and with the decision stated rather than implied;
-- the answer matches yours. Where they differ, go back to the source and keep the
-  one the evidence supports. The draft may be right and you may be wrong;
-- the same value and decision appear everywhere they are repeated (summary,
-  tables, drawings, files, messages).
-For designs, models, drawings and code, test every stated limit against the saved
-file itself, with a script where possible, not against what the draft says.
-
-Step 3. Correct the deliverables in place.
-- Fix what is wrong, unsupported, missing or left as a placeholder. Keep what is
-  right: no rewriting for style, no added padding, no change of format or path.
-- Say plainly what cannot be concluded and what would settle it.
-- Do not mention this check, the draft or the ledger in any deliverable.{apps}
-- Reopen each changed file to confirm that it opens and holds the change.
-
-End with the complete final summary of the task: what was delivered and where, the
-key results and decisions, and the assumptions and open items. It replaces the
-draft's summary, which was:
-
-<draft_summary>
-{summary.strip() or '(none)'}
-</draft_summary>
-"""
 
 
 class Flow:
@@ -317,36 +273,52 @@ class Flow:
     self.deliverables = deliverable_paths(
         session.instruction, session.workdir or ""
     )
+    # Used only when the instruction gives no exact path.
+    self.folder = "" if self.deliverables else output_folder(
+        session.instruction, session.workdir or ""
+    )
+    self.names = [] if self.deliverables else named_files(session.instruction)
     self.key = hashlib.sha256(session.instruction.encode()).hexdigest()[:16]
     # Developer runs only: where the draft is saved, and where one is read back
-    # so that the closing stage alone can be repeated on it.
+    # so that it can be judged again without running the model.
     self.save_dir = os.environ.get("PLE_DRAFT_SAVE_DIR")
     self.load_dir = os.environ.get("PLE_DRAFT_LOAD_DIR")
 
   async def run(self) -> None:
     session = self.session
-    stage = stages()
-    await session.log(f"flow: {stage}; {len(self.deliverables)} file(s) asked for")
+    await session.log(
+        f"flow: {len(self.deliverables)} file(s) asked for"
+        + (f"; answer folder {self.folder}" if self.folder else "")
+        + (f"; by name {', '.join(self.names)}" if self.names else "")
+    )
     await self.quiet(f"mkdir -p {WORK_DIR} && touch {MARKER}")
     if self.load_dir:
       await self.load_draft()
     else:
       left = session.time_left()
-      budget = None
-      if left is not None and stage == "full":
-        budget = max(left * 0.5, left - DRAFT_RESERVE_SEC)
+      budget = None if left is None else max(left * 0.8, left - RESERVE_SEC)
       await self.turn(draft_prompt(session.instruction), budget_sec=budget)
       await self.file_rounds("main", MAX_FILE_RETURNS)
       await self.save_draft()
-    if stage == "full" and await self.closing():
-      await self.file_rounds(CLOSING_THREAD, 1)
     if not (session.final_message or "").strip():
-      session.final_message = self.fallback()
+      session.final_message = await self.fallback()
       await session.log("flow: the agent gave no final message; wrote one")
 
-  def fallback(self) -> str:
-    listed = ", ".join(self.deliverables) or "the task folder"
-    return f"The work is saved in {listed}. No closing summary was written."
+  async def fallback(self) -> str:
+    """A final message that claims only what is really on disk."""
+    there = []
+    for path in self.deliverables:
+      try:
+        data, reason = await self.gate.fetch(path)
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        if type(exc).__name__ == "Cancelled":
+          raise
+        continue
+      if data or reason:
+        there.append(path)
+    if there:
+      return f"Files saved: {', '.join(there)}. No closing summary was written."
+    return "The work stopped before a deliverable or a summary was written."
 
   async def quiet(self, command: str, timeout_sec: int = 60) -> dict[str, Any]:
     """Runs a housekeeping command whose failure must not end the task."""
@@ -369,20 +341,52 @@ class Flow:
 
   # The file check.
 
-  async def file_problems(self) -> list[str]:
-    """Opens every file asked for; returns what is wrong, for the agent."""
-    if not self.deliverables:
+  async def locate(self) -> list[str]:
+    """Finds the answer files when the task gives a folder or a name only."""
+    if self.folder:
+      where = f"{shlex.quote(self.folder)} -type f"
+    elif self.names:
+      match = " -o ".join(f"-name {shlex.quote(n)}" for n in self.names)
+      where = f"/ -xdev -type f \\( {match} \\) -not -path '/proc/*'"
+    else:
       return []
+    done = await self.quiet(
+        f"find {where} -newer {MARKER} -print 2>/dev/null | head -n 40"
+    )
+    return [p for p in str(done.get("output") or "").splitlines()
+            if p.startswith("/")]
+
+  async def file_problems(self) -> list[str] | None:
+    """Opens every file asked for; returns what is wrong, for the agent.
+
+    `None` means that nothing was checked, which is not the same as no problem.
+    """
+    if self.folder or self.names:
+      self.deliverables = await self.locate()
+      if self.folder and not self.deliverables:
+        return [f"MISSING {self.folder}/: the answer folder holds no file"]
+      seen = {posixpath.basename(p) for p in self.deliverables}
+      absent = [n for n in self.names if n not in seen]
+      # with apps, the file may exist only in the app's document store
+      if self.names and absent and not self.session.mcp_servers:
+        return [f"MISSING {n}: no file with this name was written" for n in absent]
+    if not self.deliverables:
+      return None
     self.gate.items = [
         self.gate_item(path) for path in self.deliverables
     ]
-    try:
-      results = await self.gate.check()
-    except Exception as exc:  # pylint: disable=broad-exception-caught
-      if type(exc).__name__ == "Cancelled":
-        raise
-      await self.session.log(f"files: the check itself failed ({exc})"[:300])
-      return []
+    for attempt in (1, 2):
+      try:
+        results = await self.gate.check()
+        break
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        if type(exc).__name__ == "Cancelled":
+          raise
+        await self.session.log(
+            f"files: the check itself failed, try {attempt} ({exc})"[:300]
+        )
+    else:
+      return None
     return [r.line() for r in results if r.status != "PASS"]
 
   @staticmethod
@@ -394,8 +398,11 @@ class Flow:
   async def file_rounds(self, thread: str, returns: int) -> None:
     for n in range(returns + 1):
       problems = await self.file_problems()
+      if problems is None:
+        await self.session.log("files: NOT CHECKED")
+        return
       await self.session.log(
-          f"files: {len(self.deliverables) - len(problems)} of"
+          f"files: {max(0, len(self.deliverables) - len(problems))} of"
           f" {len(self.deliverables)} open"
       )
       if not problems or n == returns:
@@ -405,51 +412,6 @@ class Flow:
         await self.session.log(f"files: not sent back, {why}")
         return
       await self.turn(files_prompt(problems[:20]), thread=thread)
-
-  # The closing stage.
-
-  async def closing(self) -> bool:
-    """Runs the closing check; returns whether it ran."""
-    why = self.may_start(MIN_CLOSING_SEC)
-    if why:
-      await self.session.log(f"closing: skipped, {why}")
-      return False
-    left = self.session.time_left()
-    budget = MAX_CLOSING_SEC
-    if left is not None:
-      budget = min(budget, left * CLOSING_SHARE)
-    kept = self.session.final_message or ""
-    started = time.monotonic()
-    try:
-      await self.turn(
-          closing_prompt(
-              self.session.instruction,
-              self.deliverables,
-              kept,
-              bool(self.session.mcp_servers),
-              int(budget // 60),
-          ),
-          thread=CLOSING_THREAD,
-          budget_sec=budget,
-      )
-    except RuntimeError as exc:
-      # the draft stands
-      await self.session.log(f"closing: failed ({exc})"[:500])
-      self.session.final_message = kept
-      return False
-    if time.monotonic() - started >= budget - 60:
-      # stopped mid-work, so its last text is a progress note, not a summary
-      await self.session.log("closing: out of time; asking for the summary")
-      if not self.may_start(300):
-        await self.turn(
-            "Time is up. Make sure every deliverable on disk is complete and"
-            " opens, then end with the complete final summary of the task.",
-            thread=CLOSING_THREAD,
-            budget_sec=600,
-        )
-    if not (self.session.final_message or "").strip():
-      self.session.final_message = kept
-    return True
 
   # Developer runs: save a draft, or start from a saved one.
 

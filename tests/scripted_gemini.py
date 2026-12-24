@@ -2,8 +2,9 @@
 
   python tests/scripted_gemini.py [port]
 
-The draft conversation calls every task tool once and writes the smoke task's
-file; the closing conversation reopens it. Each request is summarised on
+The conversation calls every task tool once and writes the first file the task
+names. It answers "TOOL FAILED" when a tool is missing or any call failed, so a
+smoke run cannot look right without working tools. Each request is summarised on
 stdout: thinking level, number of tools, and what was called.
 """
 import http.server
@@ -17,23 +18,21 @@ def plan(body):
   contents = body.get("contents") or []
   texts = "\n".join(p.get("text", "") for c in contents for p in c.get("parts", []))
   done = sum("functionResponse" in p for c in contents for p in c.get("parts", []))
-  closing = "You are the checking engineer" in texts
+  failed = [r for c in contents for p in c.get("parts", []) if "functionResponse" in p
+            for r in [json.dumps(p["functionResponse"].get("response"))]
+            if re.search(r'"error"|"isError": true|exit_code=(?!0\b)|onnection refused', r)]
   tiny = ("python3 - <<'X'\nimport base64\nopen('/tmp/p.png','wb').write(base64.b64decode("
           "'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='))\nX")
   paths = re.findall(r"(?<![\w])(/[\w./-]+\.\w{2,4})", texts)
   target = "hello.txt" if "`hello.txt`" in texts else paths[0] if paths else "/tmp/none.txt"
-  if closing:
-    steps = [("write_file", {"path": "/tmp/ple/ledger.md", "content": "- q: SUPPORTED\n"}),
-             ("read_file", {"path": target})]
-  else:
-    steps = [("shell", {"command": "pwd; ls"}),
+  steps = [("shell", {"command": "pwd; ls"}),
              ("write_file", {"path": "/tmp/note.txt", "content": "alpha\n"}),
              ("edit_file", {"path": "/tmp/note.txt", "old_text": "alpha", "new_text": "beta"}),
              ("read_document", {"path": "/tmp/note.txt"}),
              ("shell", {"command": tiny}),
              ("view", {"path": "/tmp/p.png"}),
              ("write_file", {"path": target, "content": "HELLO\n"})]
-  return closing, done, steps[done] if done < len(steps) else None
+  return failed, done, steps[done] if done < len(steps) else None
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -69,18 +68,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
       return
     names = [f["name"] for t in body.get("tools") or [] for f in t.get("functionDeclarations", [])]
     level = (body.get("generationConfig") or {}).get("thinkingConfig")
-    closing, done, step = plan(body)
+    failed, done, step = plan(body)
     call = next((n for n in names if step and n.endswith(step[0])), None)
     last = [json.dumps(p["functionResponse"])[:160] for c in body.get("contents", [])
             for p in c.get("parts", []) if "functionResponse" in p][-1:]
     print(json.dumps({"path": self.path[:80], "level": level, "tools": len(names),
-                      "closing": closing, "done": done, "call": call, "last": last}), flush=True)
+                      "failed": failed[:1], "done": done, "call": call, "last": last}), flush=True)
     if call:
       # agy adds required fields of its own to every tool
       extra = {k: "x" for k in schemas[call].get("required", []) if k not in step[1]}
       part = {"functionCall": {"name": call, "args": {**extra, **step[1]}}}
     else:
-      part = {"text": "Closing summary: checked." if closing else "OK. Draft summary."}
+      part = {"text": f"TOOL FAILED: {step or failed}" if step or failed else "OK. Summary."}
     out = {"candidates": [{"index": 0, "finishReason": "STOP",
                            "content": {"role": "model", "parts": [part]}}],
            "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 10, "totalTokenCount": 110}}

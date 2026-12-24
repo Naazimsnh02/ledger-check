@@ -25,7 +25,7 @@ Runs that lose their connection before answering, hit a rate limit, or produce
 no output for `STALL_SEC` seconds are automatically resumed in the same
 conversation (up to `MAX_RUNS` total runs).
 
-`flow.Flow` runs the stages: draft, file check, closing check (see flow.py).
+`flow.Flow` runs the stages: the work, then the file check (see flow.py).
 
 Based on the kit's agy-gemini sample and on ple-agy-harness by kuotunyu, both
 Apache-2.0; changes are listed in NOTICE.
@@ -346,8 +346,11 @@ def redact(message: str) -> str:
 class Stream:
   """One CLI run. Never accumulate previous steps or raw stream files."""
 
-  def __init__(self, session, thread):
+  def __init__(self, session, thread, kept=""):
     self.session = session
+    # The answer of an earlier turn. It stands until this turn completes, so a
+    # repair that is cut off never leaves its progress notes as the answer.
+    self.kept = kept
     self.last = time.monotonic()
     self.index = None
     self.answer = ""
@@ -409,7 +412,9 @@ class Stream:
           error=redact(str(result.get("error") or ""))[:4096],
           usage={k: usage[k] for k in ("input_tokens", "output_tokens", "cache_read_tokens")
                  if isinstance(usage, dict) and isinstance(usage.get(k), int)})
-    if is_main(out["thread"]) and (kind == "agent_response" or self.result):
+    done = self.result and out["status"] == "SUCCESS"
+    if is_main(out["thread"]) and (
+        done if self.kept else kind == "agent_response" or self.result):
       self.session.final_message = final_message([out]) or self.session.final_message
 
   def finish(self, done, stopped=False):
@@ -860,6 +865,7 @@ async def solve(session: taskbridge.Session) -> str:
         nonlocal count, used
         conversation = conversations.get(thread)
         first_prompt = prompt
+        kept = session.final_message or ""
         ends = None if budget_sec is None else time.monotonic() + budget_sec
         for n in range(MAX_RUNS):
           if ends is not None and ends - time.monotonic() < 60:
@@ -867,7 +873,7 @@ async def solve(session: taskbridge.Session) -> str:
           # numbered across turns, so a later turn never overwrites a stream
           index = count
           count += 1
-          stream = Stream(session, thread)
+          stream = Stream(session, thread, kept)
           pidfile = home / f"agy{index}.pid"
           env = relay.env({
               **os.environ,
@@ -953,6 +959,7 @@ async def solve(session: taskbridge.Session) -> str:
           if (
               wait is None
               or n + 1 == MAX_RUNS
+              or used > flow.TOKEN_GUARD
               or (ends is not None and ends - time.monotonic() < wait + 60)
               or (left is not None and left < wait + STOP_BEFORE_SEC + 120)
           ):
@@ -974,7 +981,11 @@ async def solve(session: taskbridge.Session) -> str:
             conversations.pop(thread, None)
             prompt = FRESH_START.format(
                 error=str(run["error"] or "")[:160],
-                instruction=first_prompt,
+                instruction=(
+                    first_prompt if session.instruction in first_prompt
+                    # a repair prompt alone would lose the task itself
+                    else f"{flow.draft_prompt(session.instruction)}\n\n{first_prompt}"
+                ),
             )
             continue
           if restart:

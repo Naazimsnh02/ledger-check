@@ -28,6 +28,10 @@ class Session:
 
   async def exec(self, command, timeout_sec=120):
     self.commands.append(command)
+    if command.startswith("find ") and "/.start" in command:
+      hit = [p for p in self.files if p.startswith("/app/output/")
+             or p.endswith("Memo_Of_Record.docx")]
+      return {"exit_code": 0, "output": "\n".join(hit)}
     if "tar --null" in command:
       out = io.BytesIO()
       with tarfile.open(fileobj=out, mode="w") as t:
@@ -60,7 +64,7 @@ def run(session, script, tokens=0, **env):
     calls.append((thread, prompt, budget_sec))
     script(session, len(calls), thread)
 
-  keys = ("PLE_STAGES", "PLE_DRAFT_SAVE_DIR", "PLE_DRAFT_LOAD_DIR")
+  keys = ("PLE_DRAFT_SAVE_DIR", "PLE_DRAFT_LOAD_DIR")
   clean = {k: v for k, v in os.environ.items() if k not in keys}
   with mock.patch.dict(os.environ, {**clean, **env}, clear=True):
     f = flow.Flow(session, gate.Gate(session), turn, lambda: tokens)
@@ -76,82 +80,98 @@ def good(session, n, thread):
 
 class Stages(unittest.TestCase):
 
-  def test_draft_then_closing_in_a_fresh_thread(self):
+  def test_one_turn_when_the_files_open(self):
     s = Session(TASK)
     calls = run(s, good)
-    self.assertEqual([c[0] for c in calls], ["main", flow.CLOSING_THREAD])
+    self.assertEqual([c[0] for c in calls], ["main"])
     self.assertIn(TASK, calls[0][1])
-    self.assertIn(TASK, calls[1][1])
-    self.assertIn("summary 1", calls[1][1])
-    self.assertIn("/app/out/memo.md", calls[1][1])
-    self.assertEqual(s.final_message, "summary 2")
+    self.assertIn("Working rules", calls[0][1])
+    self.assertEqual(s.final_message, "summary 1")
+    self.assertIn("files: 2 of 2 open", s.logs)
+
+  def test_time_is_kept_for_repairs(self):
+    self.assertEqual(run(Session(TASK, left=20000), good)[0][2], 18200)
+    self.assertEqual(run(Session(TASK, left=1000), good)[0][2], 800)
 
   def test_missing_file_is_sent_back_at_most_twice(self):
     def script(session, n, thread):
       session.files["/app/out/memo.md"] = b"x"
       session.final_message = "s"
     calls = run(Session(TASK), script)
-    self.assertEqual([c[0] for c in calls],
-                     ["main"] * 3 + [flow.CLOSING_THREAD] * 2)
+    self.assertEqual([c[0] for c in calls], ["main"] * 3)
     self.assertIn("/app/out/data.json", calls[1][1])
     self.assertNotIn("memo.md:", calls[1][1])
+    self.assertEqual(len(run(Session(TASK, left=500), script)), 1)
+    self.assertEqual(len(run(Session(TASK), script, tokens=61_000_000)), 1)
 
   def test_broken_json_is_sent_back(self):
     def script(session, n, thread):
       good(session, n, thread)
       if n == 1:
         session.files["/app/out/data.json"] = b"{"
-    self.assertEqual([c[0] for c in run(Session(TASK), script)],
-                     ["main", "main", flow.CLOSING_THREAD])
+    self.assertEqual(len(run(Session(TASK), script)), 2)
 
-  def test_no_closing_without_time_or_tokens(self):
-    self.assertEqual(len(run(Session(TASK, left=1000), good)), 1)
-    self.assertEqual(len(run(Session(TASK), good, tokens=61_000_000)), 1)
+  def test_a_failing_checker_is_retried_and_never_reported_as_open(self):
+    for failures, line in ((1, "files: 2 of 2 open"), (2, "files: NOT CHECKED")):
+      s, left = Session(TASK), [failures]
+      real = gate.Gate.check
 
-  def test_draft_only(self):
-    self.assertEqual(len(run(Session(TASK), good, PLE_STAGES="draft")), 1)
-    with self.assertRaises(ValueError):
-      run(Session(TASK), good, PLE_STAGES="drfat")
+      async def check(self):
+        if left[0]:
+          left[0] -= 1
+          raise ValueError("broken")
+        return await real(self)
 
-  def test_failed_closing_keeps_the_draft_summary(self):
-    def script(session, n, thread):
-      if thread != "main":
-        session.final_message = "half"
-        raise RuntimeError("model down")
-      good(session, n, thread)
+      with mock.patch.object(gate.Gate, "check", check):
+        run(s, good)
+      self.assertIn(line, s.logs)
+      self.assertEqual("files: 2 of 2 open" in s.logs, failures == 1)
+
+  def test_answer_folder(self):
+    task = "Write the memo. Save the files that make up your answer under `output/` in this workspace."
+    calls = run(Session(task), lambda s, n, t: setattr(s, "final_message", "x"))
+    self.assertEqual(len(calls), 3)
+    self.assertIn("/app/output/: the answer folder holds no file", calls[1][1])
+    s = Session(task)
+    run(s, lambda s, n, t: s.files.update({"/app/output/a.json": b"{"}))
+    self.assertIn("files: 0 of 1 open", s.logs)
+
+  def test_file_given_by_name_only(self):
+    task = "Return your work as a single Word document named Memo_Of_Record.docx, giving each call."
+    self.assertEqual(flow.named_files(task), ["Memo_Of_Record.docx"])
+    noop = lambda s, n, t: None
+    self.assertEqual(len(run(Session(task), noop)), 3)
+    # with apps it may be only in the app's store: said plainly, not sent back
+    s = Session(task, servers=[{"name": "store"}])
+    self.assertEqual(len(run(s, noop)), 1)
+    self.assertIn("files: NOT CHECKED", s.logs)
+    s = Session(task, servers=[{"name": "store"}])
+    calls = run(s, lambda s, n, t: s.files.update({"/app/Memo_Of_Record.docx": b"bad"}))
+    self.assertIn("/app/Memo_Of_Record.docx", calls[1][1])
+
+  def test_relative_file_beside_an_absolute_one_counts(self):
+    text = "Save the script at output/run.py. Save the model to /app/output/m.ifc."
+    self.assertEqual(flow.deliverable_paths(text, "/app"),
+                     ["/app/output/m.ifc", "/app/output/run.py"])
+    text = "Save the script at other/run.py. Save the model to /app/output/m.ifc."
+    self.assertEqual(flow.deliverable_paths(text, "/app"), ["/app/output/m.ifc"])
+
+  def test_fallback_claims_only_what_exists(self):
     s = Session(TASK)
-    run(s, script)
-    self.assertEqual(s.final_message, "summary 1")
-
-  def test_apps_rule_only_with_apps(self):
-    one = run(Session(TASK), good)[1][1]
-    two = run(Session(TASK, servers=[{"name": "mail"}]), good)[1][1]
-    self.assertNotIn("same thing twice", one)
-    self.assertIn("same thing twice", two)
-
-  def test_fallback_message(self):
+    run(s, lambda *_: None)
+    self.assertNotIn("memo.md", s.final_message)
     s = Session(TASK)
-    run(s, lambda *_: None, PLE_STAGES="draft")
+    run(s, lambda s, n, t: s.files.update({"/app/out/memo.md": b"# M\n"}))
     self.assertIn("/app/out/memo.md", s.final_message)
+    self.assertNotIn("data.json", s.final_message)
 
-  def test_save_and_replay(self):
+  def test_save_and_restore(self):
     with tempfile.TemporaryDirectory() as tmp:
-      run(Session(TASK), good, PLE_STAGES="draft", PLE_DRAFT_SAVE_DIR=tmp)
-      saved = list(pathlib.Path(tmp).glob("*/draft.tar"))
-      self.assertEqual(len(saved), 1)
-      s = Session(TASK, files={"/app/out/memo.md": b"x", "/app/out/data.json": b"{}"})
-      calls = run(s, good, PLE_DRAFT_LOAD_DIR=tmp)
-      self.assertEqual([c[0] for c in calls], [flow.CLOSING_THREAD])
-      self.assertIn("summary 1", calls[0][1])
-
-
-class Rules(unittest.TestCase):
-
-  def test_paths(self):
-    self.assertEqual(flow.deliverable_paths(TASK, "/app"),
-                     ["/app/out/memo.md", "/app/out/data.json"])
-    self.assertEqual(
-        flow.deliverable_paths("Use /app/in/loads.csv to size the beam.", "/app"), [])
+      run(Session(TASK), good, PLE_DRAFT_SAVE_DIR=tmp)
+      self.assertEqual(len(list(pathlib.Path(tmp).glob("*/draft.tar"))), 1)
+      s = Session(TASK)
+      self.assertEqual(run(s, good, PLE_DRAFT_LOAD_DIR=tmp), [])
+      self.assertEqual(s.final_message, "summary 1")
 
 
 if __name__ == "__main__":
