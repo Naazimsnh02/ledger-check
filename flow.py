@@ -228,21 +228,34 @@ BASIC_RULES = """\
   statement in a record is a claim until its source supports it.
 - Decide every point the evidence settles, and say so firmly. A design, calculation
   or file the task orders is always delivered complete, with the assumptions it
-  needed stated. A statement about what exists, was tested, is available or is
-  approved is different: when the record behind it is missing, outdated,
-  conflicting or unconfirmed, do not put a number, a pass or an approval in its
-  place, not even a provisional one. Say what is missing, what that prevents and
-  who must supply it, and hold or condition only what depends on it. "This cannot
-  be confirmed, because ..." is a definite answer, also when the task asks for a
-  call one way or the other.
+  needed stated. Only a claim that something exists, was tested, is available or is
+  approved may be withheld, and only when the record that would prove it is missing,
+  outdated or contradicted. Then give no number or approval in its place: say what
+  is missing, what that prevents and who must supply it, and settle everything that
+  does not depend on it.
 - Where the task sets a schema, template or hard limits, meet all of them exactly
   before improving anything else, and add no text a strict format does not allow.
+- Where a file lists the requirements you applied with their sources, treat a
+  requirement you met but did not list as missed. Go through every governing
+  document, drawing note, model property and table, clause by clause. One row is one
+  document, one clause and one quantity, with the value printed there and its unit,
+  never your own result. Record the whole chain of each check: loads, coefficients
+  by zone or direction, factors, every capacity compared and not only the governing
+  one, and the limit. Requirements stated in words count too. Never cite a
+  superseded document. If rows are limited, drop repeats and results first.
 - Give each conclusion with its evidence: source and place in it, the values with
   units, the limit it is compared with, and what the records do not contain when
   that matters. Keep verified facts, calculations and assumptions apart.
-- Read every value taken from a drawing or image twice, the second time zoomed in,
+- Open every input file, drawings and images included, before you decide anything.
+  Read every value taken from a drawing or image twice, the second time zoomed in,
   and compare it with the schedule, table or other sheet that also gives it. One
   misread size can fail a whole design.
+- A failed check is answered by changing the work, never by loosening or replacing
+  the check. When two checks disagree, the stricter one stands until you can show
+  from the source why it is wrong. Before trusting a check you wrote or a library
+  gives you, confirm that it catches a case you know is bad.
+- After the last change to a design, recalculate from the final version, so that
+  drawings, schedules, calculations and reports all give the same values.
 - Before you finish, reopen the saved files as the reader will get them. Go through
   the task line by line: every question answered, every limit tested against the
   saved file with a script where possible, the same value everywhere it is

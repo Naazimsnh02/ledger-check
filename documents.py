@@ -428,8 +428,12 @@ def _xlsx(data: bytes, rows: tuple[int, int] | None, formulas: bool) -> Document
     ws, src = sheets[n - 1], sources.worksheets[n - 1]
     unsaved = 0
     out = []
+    # Only the asked-for rows are kept, so a huge sheet cannot fill the memory.
+    first, last = rows or (1, None)
+    first = max(1, first)
     for vals, srcs in zip(
-        ws.iter_rows(values_only=True), src.iter_rows(values_only=True)
+        ws.iter_rows(min_row=first, max_row=last, values_only=True),
+        src.iter_rows(min_row=first, max_row=last, values_only=True),
     ):
       cells = []
       for value, source in zip(vals, srcs):
@@ -445,7 +449,7 @@ def _xlsx(data: bytes, rows: tuple[int, int] | None, formulas: bool) -> Document
     label = f"sheet {n}: {ws.title}"
     if getattr(ws, "sheet_state", "visible") != "visible":
       label += " (hidden)"
-    text = _sheet_text(out, 1, rows)
+    text = _sheet_text(out, first, rows)
     if unsaved:
       text += (
           f"\n({unsaved} formula cell{'s' if unsaved != 1 else ''} had no saved"

@@ -916,6 +916,29 @@ def safe_image(block: Any) -> Any:
           "text": f"[an image from the tool was not shown: {problem}]"}
 
 
+def structured_text(result: dict[str, Any]) -> str:
+  """A tool's structured result as text, or "" when its text already has it."""
+  data = result.get("structuredContent")
+  if not data:
+    return ""
+  # Servers wrap a plain value as {"result": value}.
+  same = [data]
+  if isinstance(data, dict) and list(data) == ["result"]:
+    same.append(data["result"])
+  for block in result.get("content") or []:
+    shown = block.get("text") if isinstance(block, dict) else None
+    if not isinstance(shown, str):
+      continue
+    if shown in same:
+      return ""
+    try:
+      if json.loads(shown) in same:
+        return ""
+    except ValueError:
+      pass
+  return "structured result: " + json.dumps(data, ensure_ascii=False)
+
+
 def app_call(
     server: str, tool: str, arguments: dict[str, Any] | None = None
 ) -> dict[str, Any]:
@@ -929,6 +952,10 @@ def app_call(
   content = clipped.get("content")
   if not isinstance(content, list):
     content = text(clip(json.dumps(clipped)))
+  else:
+    extra = structured_text(res)
+    if extra:
+      content = content + text(clip(extra))
   content = [safe_image(block) for block in content]
   return {"content": content, "isError": bool(clipped.get("isError", False))}
 
