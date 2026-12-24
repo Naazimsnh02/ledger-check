@@ -248,7 +248,7 @@ WORK_SHARE, CHALLENGE_SHARE, CLOSE_SHARE = 0.6, 0.5, 0.6
 MAX_INPUTS, MAX_INPUT_BYTES, MAX_ALL_BYTES = 400, 80 << 20, 300 << 20
 INDEX_SEC = 420
 SKIP_INPUT = ("*/tools/*", "*/node_modules/*", "*/.*", "*/__pycache__/*", "*/output/*")
-RECORD = ("checks.csv", "search.csv", "decisions.csv")
+RECORD = ("checks.csv", "search.csv", "decisions.csv", "compare.csv")
 
 
 def draft_prompt(instruction: str) -> str:
@@ -531,16 +531,15 @@ class Flow:
         await self.session.log("challenge: the checker changed a deliverable; put it back")
     if result:
       await self.session.log(
-          f"challenge: {len(result['fail'])} failed or open, {len(result['better'])} better,"
+          f"challenge: {len(result['fail'])} failed or open,"
           f" objective {result['objective']}, {result['caught']} planted errors caught")
-      for f in result["fail"] + result["better"]:
+      for f in result["fail"]:
         await self.session.log("challenge: " + stages.finding_line(f)[:300])
     else:
       await self.session.log("challenge: no usable report")
     return result
 
   async def challenge_rounds(self) -> None:
-    direction = str((self.contract.get("objective") or {}).get("direction") or "")
     for n in range(MAX_CLOSE + 1):
       why = self.may_start(MIN_CHALLENGE_SEC)
       if why:
@@ -549,13 +548,13 @@ class Flow:
       result = await self.ask_checker(again=n > 0)
       if result is None:
         return
-      ok, reason = stages.accept(self.best, result, direction)
+      ok, reason = stages.accept(self.best, result)
       if ok:
         await self.keep("best")
         self.best, self.best_stamp = result, await self.stamp()
         self.best_message = self.session.final_message or ""
       await self.session.log(f"accept: {'kept' if ok else 'rejected'}, {reason}")
-      findings = result["fail"] + result["better"]
+      findings = result["fail"]
       if not findings or n == MAX_CLOSE or not ok:
         return
       why = self.may_start(MIN_CHALLENGE_SEC)

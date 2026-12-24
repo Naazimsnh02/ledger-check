@@ -117,6 +117,7 @@ class Record(unittest.TestCase):
     said = " ".join(stages.record_problems(c, {"decisions.csv": row}))
     self.assertIn("needs the missing record", said)
     self.assertIn("1 rows for 2 questions", said)
+    self.assertIn("compare.csv is missing", said)
 
 
 class Loop(unittest.TestCase):
@@ -143,11 +144,15 @@ class Loop(unittest.TestCase):
     self.assertEqual(s.final_message, "summary 3")
 
   def test_a_worse_version_is_put_back(self):
-    # today's heat case: a passing version swapped for a 0.4% gain that fails
-    for second in (report(fail=1, cost=99.6), report(cost=99.6)):
-      s, _ = self.go(scripted([report(better=1), second], [PLAN.replace(b"70", b"72")]))
+    # the foundation case: findings answered with a cheaper design that is no sounder
+    for second in (report(fail=1, cost=90), report(fail=2, cost=90)):
+      s, _ = self.go(scripted([report(fail=1), second], [PLAN.replace(b"70", b"72")]))
       self.assertEqual(s.files["/app/out/plan.csv"], PLAN)
       self.assertEqual(s.final_message, "summary 1")
+
+  def test_a_saving_alone_starts_no_change(self):
+    _, threads = self.go(scripted([report(better=1)]))
+    self.assertEqual(threads, ["main", "check"])
 
   def test_a_broken_checker_loses_nothing(self):
     s, threads = self.go(scripted([b"{", b"{"]))

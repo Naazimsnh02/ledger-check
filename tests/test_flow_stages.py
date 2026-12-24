@@ -86,6 +86,7 @@ def run(session, script, tokens=0, contract=MEMO, **env):
       session.files["/tmp/ple/contract.json"] = json.dumps(contract).encode()
       if contract["route"] == "memo":
         session.files["/tmp/ple/decisions.csv"] = DECIDED
+        session.files["/tmp/ple/compare.csv"] = b"quantity,agree\n" + b"date,yes\n" * 5
       return
     if "contract.json does not match" in prompt:
       return

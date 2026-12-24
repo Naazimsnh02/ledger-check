@@ -192,6 +192,9 @@ def record_problems(contract: dict, record: dict[str, bytes | None]) -> list[str
     rows = table(record.get("decisions.csv"))
     if not rows:
       return ["decisions.csv is missing or empty: one row for each question of the task"]
+    if len(table(record.get("compare.csv"))) < 5:
+      out.append("compare.csv is missing or nearly empty: compare each value, date and"
+                 " name you rely on with every other place that prints it")
     if len(rows) < len(contract.get("questions") or []):
       out.append(f"decisions.csv has {len(rows)} rows for"
                  f" {len(contract['questions'])} questions")
@@ -255,7 +258,6 @@ def challenge_result(data: bytes | None) -> dict | None:
   planted = [p for p in got.get("planted") or [] if isinstance(p, dict)]
   return {
       "fail": [f for f in rows if kind(f) in ("FAIL", "OPEN")],
-      "better": [f for f in rows if kind(f) == "BETTER"],
       "objective": value,
       "caught": sum(p.get("caught") is True for p in planted),
   }
@@ -268,22 +270,16 @@ def finding_line(f: dict) -> str:
   return (" ".join(p for p in parts if p) + ": " + tail + ". " + str(f.get("why", "")))[:700]
 
 
-def accept(best: dict | None, new: dict, direction: str) -> tuple[bool, str]:
-  """Whether a changed version replaces the best saved one.
+def accept(best: dict | None, new: dict) -> tuple[bool, str]:
+  """Whether a changed version replaces the best saved one: only with fewer failures.
 
-  It must have fewer failed or open checks, or as few and an objective at least
-  1% better. Everything else keeps the version already saved.
+  A better objective is no reason. In the blind runs of 24-25 December every saving
+  taken after the check gained little or broke a mandatory limit.
   """
   if best is None:
     return True, "first checked version"
   a, b = len(best["fail"]), len(new["fail"])
-  if b != a:
-    return b < a, f"{b} failed or open checks against {a}"
-  x, y = best.get("objective"), new.get("objective")
-  if x is None or y is None or not x or direction not in ("min", "max"):
-    return False, "no fewer failures and no measured gain"
-  gain = (x - y if direction == "min" else y - x) / abs(x)
-  return gain >= 0.01, f"objective gain {gain:.2%}"
+  return b < a, f"{b} failed or open checks against {a}"
 
 
 # --- prompts ---------------------------------------------------------------
@@ -319,8 +315,10 @@ Work in this order and keep the record files in {work}/ as you go.
 4. Search. When something is to be minimised or maximised, every field you are free to
    choose is a variable, settings and set points as well as sizes and counts. Search them
    together by script, not one at a time. Record it in {work}/search.csv: field, tried
-   (values separated by ;), chosen, why_fixed (only when it was not free). Keep a margin
-   on each mandatory limit larger than the error of your own model.
+   (values separated by ;), chosen, why_fixed (only when it was not free). Where a
+   limit is compared with an estimate or a calculation another engineer could do slightly
+   differently, such as settlement, temperature, flow or strength, stay about 5% inside it:
+   one broken limit costs far more than the last few percent of the objective.
 5. Requirement lists. Where a deliverable lists the requirements applied, export it by
    script from values.csv: one row for one document, one clause and one quantity, with the
    value and unit printed there and the clause or row label printed there. Include raw
@@ -350,7 +348,14 @@ question, governing_record, facts, conflicts, missing, conclusion, result, who_a
   build one from indirect evidence. CONDITIONAL when it holds only if something named is
   done first. who_acts names the person or party who must supply or decide.
 
-Then write the document from that table. Put the decisions first, each with its evidence,
+Next compare the records with each other in {work}/compare.csv: quantity, value_1, place_1,
+value_2, place_2, agree. Take every value, date, revision, elevation, dimension, material
+property, name and recipient that bears on the matter, find each other place in the files
+that prints it, and record both. Compare the text of a report with its own tables, a
+calculation's stated basis with the drawing it cites, and who was sent a record with who
+should have been. State each disagreement in the document, with both values and places.
+
+Then write the document from these tables. Put the decisions first, each with its evidence,
 its limit and its source. State what your conclusion does not cover, carry each effect into
 the items that depend on it, and end with the open items: what is missing, what that
 prevents and who must supply it. Work through the numbers yourself and show them."""
@@ -426,19 +431,18 @@ job is to find what is wrong before the client does.
   and that no decision sits outside the field the brief names for it.
 - Before you trust your checker, copy the files, plant at least three different errors
   that break a limit or make files disagree, and confirm that it catches each.
-- If the job has something to minimise or maximise, try moving each free field, alone and
-  together, in the engineer's design. Report a version that meets every limit with margin
-  and gains 1% or more.
+- Report as OPEN a calculated limit that is met by less than the error of the method, such
+  as a settlement at 98% of its limit. Do not look for savings.
 
 Write {work}/challenge.json:
 {{"planted": [{{"error": "...", "caught": true}}],
  "objective": {{"value": number recomputed from the files}},
- "findings": [{{"result": "FAIL" | "OPEN" | "BETTER", "item": "", "stage": "", "limit": "",
+ "findings": [{{"result": "FAIL" | "OPEN", "item": "", "stage": "", "limit": "",
               "source": "document, clause", "computed": "", "allowed": "",
               "why": "one or two sentences, with the change that would settle it"}}]}}
 
 FAIL is a mandatory limit or stated requirement that is broken. OPEN is one the documents
-leave in doubt for this design. BETTER is an improvement. List only these, not what
+leave in doubt for this design. List only these, not what
 passes, and nothing that is a matter of taste. An empty list is a good answer when the
 work is right. Then stop."""
 
@@ -463,7 +467,7 @@ def close_prompt(findings: list[dict], work: str) -> str:
           + "\n\nFirst verify each one against the source. If it is right, or the doubt is"
           " real, change the design or the file so that the limit is met whichever way the"
           " doubt falls, in the fields the brief names. If it is wrong, change nothing for"
-          f" it and give the source in {work}/replies.md. Take a BETTER only if your own"
-          " model confirms that every limit still holds with margin. Change nothing else."
+          f" it and give the source in {work}/replies.md. Do not use the"
+          " occasion to save cost or to relax how a limit is read. Change nothing else."
           " Then recalculate, bring every file that depends on a change into line, update"
           f" {work}/checks.csv and end with the complete final summary of the task.")
