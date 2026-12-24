@@ -1,0 +1,469 @@
+"""Prompts of each stage, and the checks code makes between them.
+
+The agent leaves its reasoning in small files under the work folder; the
+functions here read those files and the saved deliverables and return what is
+wrong in plain words. No task is named here, and nothing reads a grader or a
+reference answer.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import posixpath
+import re
+import zipfile
+
+ROUTES = ("calculation", "model", "memo")
+MAX_SHOWN = 40
+
+# --- reading what the agent wrote ------------------------------------------
+
+
+def table(data: bytes | None) -> list[dict[str, str]]:
+  """Rows of a CSV with lower-case headers; empty when it cannot be read."""
+  if not data:
+    return []
+  rows = csv.DictReader(io.StringIO(data.decode("utf-8-sig", "replace")))
+  return [
+      {str(k).strip().lower(): str(v or "").strip() for k, v in r.items() if k}
+      for r in rows
+  ]
+
+
+def load_json(data: bytes | None):
+  try:
+    return json.loads((data or b"").decode("utf-8-sig", "replace"))
+  except ValueError:
+    return None
+
+
+def _norm(name: str) -> str:
+  return re.sub(r"[^a-z0-9]+", "", str(name).lower())
+
+
+def _words(text: str) -> str:
+  return re.sub(r"\s+", " ", text)
+
+
+# --- the contract ----------------------------------------------------------
+
+
+def brief_names(brief: str) -> set[str]:
+  """Field-like names the brief prints as code: snake_case words."""
+  code = " ".join(re.findall(r"```.*?```|`[^`\n]+`", brief, re.S))
+  return {w for w in re.findall(r"(?<![\w./-])[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+(?![\w/.-]|\.\w)", code)}
+
+
+def contract_problems(contract, brief: str) -> list[str]:
+  """What is wrong with the contract, checked against the brief's own words."""
+  if not isinstance(contract, dict):
+    return ["contract.json is missing or is not a JSON object"]
+  out = []
+  if contract.get("route") not in ROUTES:
+    out.append(f"route must be one of {', '.join(ROUTES)}")
+  files = contract.get("files")
+  if not isinstance(files, list) or not all(isinstance(f, dict) and f.get("path") for f in files):
+    return out + ["files must be a list of objects, each with a path"]
+  low = brief.lower()
+  for f in files:
+    name = posixpath.basename(str(f.get("inside") or f["path"]))
+    if name.lower() not in low:
+      out.append(f"the brief does not name a file {name}")
+    if not isinstance(f.get("fields", []), list) or not isinstance(f.get("decisions", {}), dict):
+      out.append(f"{name}: fields must be a list and decisions an object")
+      continue
+    for field in f.get("fields", []):
+      if str(field).lower() not in low:
+        out.append(f"{name}: the brief does not print a field {field}")
+    for field in f.get("decisions", {}):
+      if field not in f.get("fields", []):
+        out.append(f"{name}: decision {field} is not one of its fields")
+  said = _norm(json.dumps(contract))
+  missed = sorted(n for n in brief_names(brief) if _norm(n) not in said)
+  if missed:
+    out.append("the brief prints these names, and the contract has none of them: "
+               + ", ".join(missed[:MAX_SHOWN])
+               + ". Add each as a field or allowed value, or list it under"
+               " \"not_fields\" when it is neither")
+  if contract.get("route") == "memo" and not contract.get("questions"):
+    out.append("a memo needs its questions listed under questions")
+  return out
+
+
+# --- the saved files against the contract ----------------------------------
+
+
+def unpack(files: dict[str, bytes]) -> dict[str, bytes]:
+  """Files by base name, with the members of any zip added."""
+  out = {}
+  for path, data in files.items():
+    out.setdefault(posixpath.basename(path).lower(), data)
+    if path.lower().endswith(".zip"):
+      try:
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+          for info in z.infolist():
+            if not info.is_dir() and info.file_size < 50_000_000:
+              out.setdefault(posixpath.basename(info.filename).lower(), z.read(info))
+      except (zipfile.BadZipFile, RuntimeError, NotImplementedError, OSError):
+        pass
+  return out
+
+
+def _json_keys(value, out: set[str]) -> set[str]:
+  if isinstance(value, dict):
+    for k, v in value.items():
+      out.add(_norm(k))
+      _json_keys(v, out)
+  elif isinstance(value, list):
+    for v in value:
+      _json_keys(v, out)
+  return out
+
+
+def _sheet_names(data: bytes) -> set[str] | None:
+  import openpyxl  # pylint: disable=g-import-not-at-top
+
+  try:
+    book = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    return {_norm(v) for s in book for row in s.iter_rows(max_row=2000, values_only=True)
+            for v in row if isinstance(v, str)}
+  except Exception:  # pylint: disable=broad-exception-caught
+    return None
+
+
+def file_problems(contract: dict, files: dict[str, bytes]) -> tuple[list[str], list[str]]:
+  """(problems, notices) of the saved files against the contract."""
+  have, problems, notices = unpack(files), [], []
+  for f in contract.get("files", []):
+    name = posixpath.basename(str(f.get("inside") or f["path"]))
+    data = have.get(name.lower())
+    if data is None:
+      problems.append(f"MISSING {name}")
+      continue
+    fields = [str(x) for x in f.get("fields", [])]
+    if not fields:
+      continue
+    ext = posixpath.splitext(name.lower())[1]
+    if ext in (".csv", ".tsv"):
+      rows = table(data)
+      heads = {_norm(k): k for k in (rows[0] if rows else {})}
+      absent = [x for x in fields if _norm(x) not in heads]
+      extra = [k for n, k in heads.items() if n not in {_norm(x) for x in fields}]
+      if not rows:
+        problems.append(f"{name}: it has no data rows")
+      if extra and rows:
+        notices.append(
+            f"{name}: the brief does not name the column(s) {', '.join(extra[:20])}."
+            " A reader who follows the brief never sees them. If any holds part of a"
+            " decision, change the design or the plan so that the named fields alone"
+            " say it")
+      for field, allowed in (f.get("decisions") or {}).items():
+        if not isinstance(allowed, list) or not allowed or not rows:
+          continue
+        ok = {_norm(a) for a in allowed}
+        bad = sorted({r.get(field.lower(), "") for r in rows if r.get(field.lower())
+                      and _norm(r[field.lower()]) not in ok})
+        if bad:
+          problems.append(f"{name}: {field} holds {', '.join(bad[:5])}; the brief"
+                          f" allows {', '.join(map(str, allowed[:12]))}")
+    elif ext == ".json":
+      keys = _json_keys(load_json(data), set())
+      absent = [x for x in fields if _norm(x) not in keys]
+    elif ext in (".xlsx", ".xlsm"):
+      seen = _sheet_names(data)
+      absent = [] if seen is None else [x for x in fields if _norm(x) not in seen]
+    else:
+      continue
+    if absent:
+      problems.append(f"{name}: these fields of the brief are not in it: "
+                      + ", ".join(absent[:MAX_SHOWN]))
+  return problems, notices
+
+
+# --- the work record -------------------------------------------------------
+
+
+def record_problems(contract: dict, record: dict[str, bytes | None]) -> list[str]:
+  """What the agent's own record still leaves open."""
+  out = []
+  if contract.get("route") == "memo":
+    rows = table(record.get("decisions.csv"))
+    if not rows:
+      return ["decisions.csv is missing or empty: one row for each question of the task"]
+    if len(rows) < len(contract.get("questions") or []):
+      out.append(f"decisions.csv has {len(rows)} rows for"
+                 f" {len(contract['questions'])} questions")
+    for r in rows:
+      name, result = r.get("question", "?")[:80], r.get("result", "").upper()
+      if result not in ("SETTLED", "CONDITIONAL", "WITHHELD"):
+        out.append(f"{name}: result must be SETTLED, CONDITIONAL or WITHHELD")
+      elif result != "SETTLED" and not (r.get("missing") and r.get("who_acts")):
+        out.append(f"{name}: {result} needs the missing record and who must act")
+      if not r.get("governing_record"):
+        out.append(f"{name}: no governing record is named")
+    return out
+
+  checks = table(record.get("checks.csv"))
+  if not checks:
+    out.append("checks.csv is missing or empty: one row for each limit, item and stage")
+  open_rows, bare = [], []
+  for r in checks:
+    result = r.get("result", "").upper()
+    where = " / ".join(x for x in (r.get("limit"), r.get("item"), r.get("stage")) if x)
+    if result in ("FAIL", "OPEN"):
+      open_rows.append(f"{result}: {where[:160]} {r.get('note', '')[:160]}".strip())
+    elif result not in ("PASS", "NA") or (result == "NA" and not r.get("note")):
+      bare.append(where[:100])
+  out += open_rows[:MAX_SHOWN]
+  if bare:
+    out.append("these checks have no result, or NA without a reason: " + "; ".join(bare[:15]))
+  stages = [str(s) for s in contract.get("stages") or []]
+  seen = {_norm(r.get("stage", "")) for r in checks}
+  unseen = [s for s in stages if _norm(s) not in seen]
+  if checks and unseen:
+    out.append("no check covers the stage(s) " + ", ".join(unseen))
+  decisions = {d for f in contract.get("files", []) for d in (f.get("decisions") or {})}
+  if contract.get("objective") and decisions:
+    search = {_norm(r.get("field", "")): r for r in table(record.get("search.csv"))}
+    dull = []
+    for d in sorted(decisions):
+      r = search.get(_norm(d))
+      if not r or (len(re.split(r"[;|]", r.get("tried", ""))) < 2 and not r.get("why_fixed")):
+        dull.append(d)
+    if dull:
+      out.append("search.csv must show at least two values tried, or why the value is"
+                 " fixed, for: " + ", ".join(dull[:MAX_SHOWN]))
+  return out
+
+
+# --- the challenge ---------------------------------------------------------
+
+
+def challenge_result(data: bytes | None) -> dict | None:
+  """The checker's report, or None when it cannot be used."""
+  got = load_json(data)
+  if not isinstance(got, dict) or not isinstance(got.get("findings"), list):
+    return None
+  rows = [f for f in got["findings"] if isinstance(f, dict)]
+  kind = lambda f: str(f.get("result", "")).upper()
+  try:
+    value = float((got.get("objective") or {}).get("value"))
+  except (TypeError, ValueError, AttributeError):
+    value = None
+  planted = [p for p in got.get("planted") or [] if isinstance(p, dict)]
+  return {
+      "fail": [f for f in rows if kind(f) in ("FAIL", "OPEN")],
+      "better": [f for f in rows if kind(f) == "BETTER"],
+      "objective": value,
+      "caught": sum(p.get("caught") is True for p in planted),
+  }
+
+
+def finding_line(f: dict) -> str:
+  parts = [str(f.get("result", "")).upper(), str(f.get("item", "")), str(f.get("stage", "")),
+           str(f.get("limit", "")), f"({f['source']})" if f.get("source") else ""]
+  tail = f"computed {f.get('computed', '?')}, allowed {f.get('allowed', '?')}"
+  return (" ".join(p for p in parts if p) + ": " + tail + ". " + str(f.get("why", "")))[:700]
+
+
+def accept(best: dict | None, new: dict, direction: str) -> tuple[bool, str]:
+  """Whether a changed version replaces the best saved one.
+
+  It must have fewer failed or open checks, or as few and an objective at least
+  1% better. Everything else keeps the version already saved.
+  """
+  if best is None:
+    return True, "first checked version"
+  a, b = len(best["fail"]), len(new["fail"])
+  if b != a:
+    return b < a, f"{b} failed or open checks against {a}"
+  x, y = best.get("objective"), new.get("objective")
+  if x is None or y is None or not x or direction not in ("min", "max"):
+    return False, "no fewer failures and no measured gain"
+  gain = (x - y if direction == "min" else y - x) / abs(x)
+  return gain >= 0.01, f"objective gain {gain:.2%}"
+
+
+# --- prompts ---------------------------------------------------------------
+
+COMMON = """\
+- Follow the requested format, paths, file names and field names exactly.
+- Read every input file, drawings and images included. Read each value taken from a
+  drawing twice, the second time zoomed in, and compare it with the schedule or table
+  that also gives it.
+- A statement in a record is a claim until its source supports it. Use the current
+  revision, never a superseded one, and say which document governs a conflict.
+- A decision counts only where the brief asks for it. Never put part of an answer in
+  an extra column, a note or another file.
+- Write Python to script files and run those, on Python 3.
+- When you finish, reopen the saved files as the reader will get them."""
+
+CALCULATION = """\
+Work in this order and keep the record files in {work}/ as you go.
+
+1. Values. Put every number the job uses in {work}/values.csv: id, value, unit, document,
+   clause, note. Take it from the document that governs. Your scripts read numbers from
+   this file and hold none of their own. Settle how each limit is to be read before you
+   design: what it applies to, whether it is inclusive, which quantity it limits.
+2. First version. Solve the job with those values, save a complete valid deliverable,
+   then improve it.
+3. Checks. {work}/checks.csv has one row for each limit, item and stage of the work:
+   limit, source, item, stage, demand, capacity, unit, result, note. Walk every
+   document clause by clause so that no limit is missed, and every stage, not only the
+   main one. result is PASS, FAIL, OPEN or NA. A doubt, a caution, an assumption the
+   records do not support or "to be confirmed on site" about a mandatory limit is OPEN,
+   and an OPEN row is a failed check: change the design until the limit is met whichever
+   way the doubt falls.
+4. Search. When something is to be minimised or maximised, every field you are free to
+   choose is a variable, settings and set points as well as sizes and counts. Search them
+   together by script, not one at a time. Record it in {work}/search.csv: field, tried
+   (values separated by ;), chosen, why_fixed (only when it was not free). Keep a margin
+   on each mandatory limit larger than the error of your own model.
+5. Requirement lists. Where a deliverable lists the requirements applied, export it by
+   script from values.csv: one row for one document, one clause and one quantity, with the
+   value and unit printed there and the clause or row label printed there. Include raw
+   inputs, coefficients, factors, every capacity compared, limits, and requirements stated
+   in words. A value the documents only imply goes in as computed, under its clause. A
+   requirement you met but did not list counts as missed. When rows are limited, drop
+   repeats and your own results first.
+6. Recalculate from the final version, so that every file gives the same values."""
+
+MODEL = CALCULATION + """
+7. The deliverable is a drawing or model. Build it by script, then open the saved file
+   with a separate script and measure it: positions, clearances, counts, names and types.
+   checks.csv holds what was measured in the file, not what was intended."""
+
+MEMO = """\
+Before writing, complete {work}/decisions.csv, one row for each question, check or item
+the task asks you to settle, and for each one its governing procedure makes necessary:
+question, governing_record, facts, conflicts, missing, conclusion, result, who_acts.
+
+- facts: the values with units and where each is printed. conflicts: every place where two
+  records disagree, or where a premise given in the request or in a record is not what its
+  source shows, and which one governs.
+- missing: the record that would settle it and is not on file, is outdated or is for
+  another item. Look for what is absent as carefully as for what is there.
+- result: SETTLED when the records decide it, and then decide it firmly. WITHHELD when the
+  record it needs is missing: give no figure, pass or approval in its place, and do not
+  build one from indirect evidence. CONDITIONAL when it holds only if something named is
+  done first. who_acts names the person or party who must supply or decide.
+
+Then write the document from that table. Put the decisions first, each with its evidence,
+its limit and its source. State what your conclusion does not cover, carry each effect into
+the items that depend on it, and end with the open items: what is missing, what that
+prevents and who must supply it. Work through the numbers yourself and show them."""
+
+RULES = {"calculation": CALCULATION, "model": MODEL, "memo": MEMO}
+
+CONTRACT = """\
+Read the task and the brief it points to. Do not solve anything yet. Write
+{work}/contract.json, which states exactly what must be handed over:
+
+{{"route": "calculation" | "model" | "memo",
+ "files": [{{"path": "file to save", "inside": "name within the archive, or null",
+            "fields": ["every column, key or parameter name the brief prints for it"],
+            "decisions": {{"field you are free to choose": ["allowed values, if listed"]}}}}],
+ "not_fields": ["names the brief prints that are neither"],
+ "items": ["what is graded separately: each plant, circuit, zone, wall ..."],
+ "stages": ["each stage or state the brief or the work passes through"],
+ "objective": {{"name": "...", "direction": "min" | "max"}} or null,
+ "questions": ["memo only: each thing to be settled"]}}
+
+route is calculation when numbers must be worked out or a design chosen, model when the
+main result is a drawing or building model, memo when it is a written review or decision.
+Copy names exactly as printed. In decisions list every field whose value is your choice,
+settings and set points included. {index}
+
+Stop when the file is saved."""
+
+
+def contract_prompt(instruction: str, work: str, index: str) -> str:
+  return (f"{instruction}\n\n---\nThis job is done in steps. Step 1 only:\n\n"
+          + CONTRACT.format(work=work, index=index))
+
+
+def contract_fix_prompt(problems: list[str], work: str) -> str:
+  return (f"{work}/contract.json does not match the brief:\n"
+          + "\n".join(f"- {p}" for p in problems[:MAX_SHOWN])
+          + "\nCorrect it, then stop.")
+
+
+def work_prompt(route: str, work: str) -> str:
+  return ("Step 2: do the whole job now and save the deliverables.\n\n"
+          + RULES[route].format(work=work) + "\n\nThroughout:\n" + COMMON
+          + "\n\nWhen you stop, the harness opens the saved files, compares them with the"
+          " contract and reads your record. End with the final summary the task asks for.")
+
+
+def return_prompt(problems: list[str], notices: list[str]) -> str:
+  text = ("The harness checked the saved files and your record and found:\n"
+          + "\n".join(f"- {p}" for p in problems[:MAX_SHOWN]))
+  if notices:
+    text += "\n\nAlso look at:\n" + "\n".join(f"- {n}" for n in notices)
+  return text + ("\n\nSettle each one in the work itself. A failed or open check is closed"
+                 " by changing the design, not the check or its wording. If an entry is"
+                 " mistaken, show it from the source in the record. Then update every file"
+                 " that depends on the change and end with the complete final summary.")
+
+
+CHALLENGE = """\
+---
+Another engineer has done the task above and saved the files. You are the checker. Your
+job is to find what is wrong before the client does.
+
+- Read the brief, the project documents and the saved deliverables. Take every design
+  value from the deliverables, reading only the fields the brief names. Do not open
+  {work}/, except {work}/contract.json and {index}; the engineer's own calculations are
+  there and would steer you.
+- Do not change any deliverable. Keep your scripts in {work}/check/.
+- Write your own calculation from the documents. For every item, every stage and every
+  mandatory limit, recompute the demand and compare. Walk the documents clause by clause to
+  find the limits, and look hardest at stages, states and side effects that are easy to
+  pass over: start-up, draining, temporary conditions, part load, what leaves the site.
+- Recompute every reported total from the files. Check that files agree with each other
+  and that no decision sits outside the field the brief names for it.
+- Before you trust your checker, copy the files, plant at least three different errors
+  that break a limit or make files disagree, and confirm that it catches each.
+- If the job has something to minimise or maximise, try moving each free field, alone and
+  together, in the engineer's design. Report a version that meets every limit with margin
+  and gains 1% or more.
+
+Write {work}/challenge.json:
+{{"planted": [{{"error": "...", "caught": true}}],
+ "objective": {{"value": number recomputed from the files}},
+ "findings": [{{"result": "FAIL" | "OPEN" | "BETTER", "item": "", "stage": "", "limit": "",
+              "source": "document, clause", "computed": "", "allowed": "",
+              "why": "one or two sentences, with the change that would settle it"}}]}}
+
+FAIL is a mandatory limit or stated requirement that is broken. OPEN is one the documents
+leave in doubt for this design. BETTER is an improvement. List only these, not what
+passes, and nothing that is a matter of taste. An empty list is a good answer when the
+work is right. Then stop."""
+
+
+def challenge_prompt(instruction: str, work: str, index: str, again: bool, few: bool = False) -> str:
+  if few:
+    return (f"{work}/challenge.json is missing, is not valid, or shows fewer than three"
+            " planted errors caught. Complete it as asked, then stop.")
+  if again:
+    return ("The engineer has changed the files. Run your whole checker again on the files"
+            f" as they are saved now, and write {work}/challenge.json afresh with every"
+            " finding that still holds or is new. The engineer's answers to your last"
+            f" findings, if any, are in {work}/replies.md: accept one only when the source"
+            " it cites bears it out. Then stop.")
+  return instruction + "\n\n" + CHALLENGE.format(work=work, index=index or "the clause index")
+
+
+def close_prompt(findings: list[dict], work: str) -> str:
+  return ("Step 3: a second engineer checked your saved files with an independent"
+          " calculation and reports:\n"
+          + "\n".join(f"- {finding_line(f)}" for f in findings[:MAX_SHOWN])
+          + "\n\nFirst verify each one against the source. If it is right, or the doubt is"
+          " real, change the design or the file so that the limit is met whichever way the"
+          " doubt falls, in the fields the brief names. If it is wrong, change nothing for"
+          f" it and give the source in {work}/replies.md. Take a BETTER only if your own"
+          " model confirms that every limit still holds with margin. Change nothing else."
+          " Then recalculate, bring every file that depends on a change into line, update"
+          f" {work}/checks.csv and end with the complete final summary of the task.")

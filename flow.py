@@ -1,17 +1,22 @@
-"""The stages around the agent: the work, then a check of the saved files.
+"""The stages around the agent. Code runs the job; the agent does one step at a time.
 
 `serve.py` gives this module the task session, the file gate and one coroutine,
 `turn(prompt, thread="main", budget_sec=None)`, which sends a prompt to the
 agent and returns when it stops. Prompts with the same `thread` share one
 conversation.
 
-  1. work   The agent does the task under `BASIC_RULES`, which end with its own
-            check of the saved files.
-  2. files  The harness opens every file the task asks for and sends the agent
-            back, at most twice, when one is missing or unreadable.
-
-A second conversation that re-derived the decisions and corrected the draft was
-measured and removed: on six tasks it added 73% to cost and no reliable gain.
+  1. read       Code indexes every input file by clause, table row and note.
+  2. contract   The agent states what must be handed over; code compares it with
+                the brief's own words.
+  3. work       The agent does the job by the rules of its route and leaves a
+                record: values, checks, search, or a decision table for a memo.
+                Code opens the files, compares them with the contract and reads
+                the record, and sends the agent back at most twice.
+  4. challenge  A second conversation recomputes the saved files from the source
+                documents, without the first one's reasoning (not for memos).
+  5. close      The first conversation settles what was found, at most twice.
+  6. accept     Code keeps the version with fewest failures and puts it back
+                when a later one is worse, or when a stage breaks.
 
 Everything here is general: no task is named, and no grader or reference
 answer is ever read.
@@ -22,6 +27,7 @@ come from ple-agy-harness by kuotunyu (Apache-2.0); see NOTICE.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import json
@@ -32,6 +38,9 @@ import re
 import shlex
 import tarfile
 from typing import Any, Awaitable, Callable
+
+import clauses
+import stages
 
 # An absolute path, or a relative one with at least one folder
 # (output/solution.py), ending in a file extension.
@@ -219,57 +228,7 @@ def named_files(instruction: str) -> list[str]:
   return list(dict.fromkeys(names))
 
 
-BASIC_RULES = """\
-- Follow the requested format, paths and file names exactly. Where the task gives
-  a verbatim output format, emit it as given, with no decoration. Otherwise answer
-  each question separately and plainly, near the start.
-- Check what the request and the project's own documents take for granted against
-  the governing source: current revision, drawings, raw data, applicable limits. A
-  statement in a record is a claim until its source supports it.
-- Decide every point the evidence settles, and say so firmly. A design, calculation
-  or file the task orders is always delivered complete, with the assumptions it
-  needed stated. Only a claim that something exists, was tested, is available or is
-  approved may be withheld, and only when the record that would prove it is missing,
-  outdated or contradicted. Then give no number or approval in its place: say what
-  is missing, what that prevents and who must supply it, and settle everything that
-  does not depend on it.
-- Give every check, screen or question its own explicit result. When the data a
-  check needs is not on file, its result is inconclusive: do not work out a pass from
-  indirect evidence or put a similar record in its place. Name the missing record, and
-  apply what the governing procedure says for that case.
-- Where the task sets a schema, template or hard limits, meet all of them exactly
-  before improving anything else, and add no text a strict format does not allow.
-- Where a file lists the requirements you applied with their sources, treat a
-  requirement you met but did not list as missed. Go through every governing
-  document, drawing note, model property and table, clause by clause. One row is one
-  document, one clause and one quantity, with the value printed there and its unit,
-  never your own result. Record the whole chain of each check: loads, coefficients
-  by zone or direction, factors, every capacity compared and not only the governing
-  one, and the limit. Requirements stated in words count too. Never cite a
-  superseded document. If rows are limited, drop repeats and results first.
-- Give each conclusion with its evidence: source and place in it, the values with
-  units, the limit it is compared with, and what the records do not contain when
-  that matters. Keep verified facts, calculations and assumptions apart.
-- Open every input file, drawings and images included, before you decide anything.
-  Read every value taken from a drawing or image twice, the second time zoomed in,
-  and compare it with the schedule, table or other sheet that also gives it. One
-  misread size can fail a whole design.
-- A failed check is answered by changing the work, never by loosening or replacing
-  the check. When two checks disagree, the stricter one stands until you can show
-  from the source why it is wrong. Before trusting a check you wrote or a library
-  gives you, confirm that it catches a case you know is bad.
-- After the last change to a design, recalculate from the final version, so that
-  drawings, schedules, calculations and reports all give the same values.
-- Before you finish, reopen the saved files as the reader will get them. Go through
-  the task line by line: every question answered, every limit tested against the
-  saved file with a script where possible, the same value everywhere it is
-  repeated, and work in apps saved once and not duplicated.
-- Write Python to script files and run those. Keep helper modules silent on import.
-  Change existing files with `edit_file` rather than rewriting them.
-"""
-
-
-WORK_DIR = "/tmp/ple"
+WORK_DIR = os.environ.get("PLE_WORK_DIR") or "/tmp/ple"
 MARKER = WORK_DIR + "/.start"
 # A turn that sends the agent back needs at least this much time.
 MIN_TURN_SEC = 600
@@ -280,11 +239,21 @@ RESERVE_SEC = 1800
 TOKEN_GUARD = 60_000_000
 MAX_FILE_RETURNS = 2
 MAX_SNAPSHOT = 200 << 20
+MAX_CLOSE = 2
+# A challenge needs at least this much time to be worth starting.
+MIN_CHALLENGE_SEC = 1500
+# Share of the time left that each stage may use.
+WORK_SHARE, CHALLENGE_SHARE, CLOSE_SHARE = 0.6, 0.5, 0.6
+# Input files read for the clause index.
+MAX_INPUTS, MAX_INPUT_BYTES, MAX_ALL_BYTES = 400, 80 << 20, 300 << 20
+INDEX_SEC = 420
+SKIP_INPUT = ("*/tools/*", "*/node_modules/*", "*/.*", "*/__pycache__/*", "*/output/*")
+RECORD = ("checks.csv", "search.csv", "decisions.csv")
 
 
 def draft_prompt(instruction: str) -> str:
-  """The task, then the general working rules."""
-  return f"{instruction}\n\n---\nWorking rules:\n{BASIC_RULES}"
+  """The task with the general rules, for a conversation that must start over."""
+  return f"{instruction}\n\n---\nThroughout:\n{stages.COMMON}"
 
 
 def files_prompt(problems: list[str]) -> str:
@@ -325,6 +294,13 @@ class Flow:
     # so that it can be judged again without running the model.
     self.save_dir = os.environ.get("PLE_DRAFT_SAVE_DIR")
     self.load_dir = os.environ.get("PLE_DRAFT_LOAD_DIR")
+    self.brief = session.instruction
+    self.index = self.index_note = ""
+    self.contract: dict[str, Any] = {}
+    self.contract_asked = False
+    self.route = "calculation"
+    self.best: dict[str, Any] | None = None
+    self.best_stamp = self.best_message = ""
 
   async def run(self) -> None:
     session = self.session
@@ -337,14 +313,269 @@ class Flow:
     if self.load_dir:
       await self.load_draft()
     else:
-      left = session.time_left()
-      budget = None if left is None else max(left * 0.8, left - RESERVE_SEC)
-      await self.turn(draft_prompt(session.instruction), budget_sec=budget)
-      await self.file_rounds("main", MAX_FILE_RETURNS)
+      await self.guarded("read", self.read_inputs())
+      await self.guarded("contract", self.make_contract())
+      await self.turn(
+          self.opening() + stages.work_prompt(self.route, WORK_DIR),
+          budget_sec=self.share(WORK_SHARE),
+      )
+      await self.work_rounds()
       await self.save_draft()
+      if self.route != "memo" and self.deliverables:
+        await self.guarded("challenge", self.challenge_rounds())
+        await self.guarded("restore", self.put_best_back())
     if not (session.final_message or "").strip():
       session.final_message = await self.fallback()
       await session.log("flow: the agent gave no final message; wrote one")
+
+  async def guarded(self, name: str, step: Awaitable[Any]) -> Any:
+    """Runs a stage whose failure must not lose the work already saved."""
+    try:
+      return await step
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      if type(exc).__name__ == "Cancelled":
+        raise
+      await self.session.log(f"{name}: stopped ({type(exc).__name__}: {exc})"[:400])
+      return None
+
+  def share(self, part: float) -> float | None:
+    """Seconds this stage may use, keeping time for the file check."""
+    left = self.session.time_left()
+    return None if left is None else max(60, min(left * part, left - RESERVE_SEC / 3))
+
+  def opening(self) -> str:
+    """The task itself, unless the contract turn has already given it."""
+    return "" if self.contract_asked else f"{self.session.instruction}\n\n---\n"
+
+  # 1. Reading the inputs.
+
+  async def read_inputs(self) -> None:
+    work = self.session.workdir or "/app"
+    if posixpath.normpath(work) == "/":
+      return
+    skip = " ".join(f"-not -path {shlex.quote(p)}" for p in SKIP_INPUT)
+    done = await self.session.exec(
+        f"find -L {shlex.quote(work)} -type f {skip} -size +0 -printf '%s\\t%p\\n'"
+        f" 2>/dev/null | sort -n | head -n {MAX_INPUTS}", timeout_sec=120)
+    sized = []
+    for line in str(done.get("output") or "").splitlines():
+      size, _, path = line.partition("\t")
+      if size.isdigit() and path.startswith("/") and path not in self.deliverables:
+        sized.append((int(size), path))
+    paths = [p for _, p in sized]
+    loop, rows, unread, total = asyncio.get_running_loop(), {}, [], 0
+    ends = loop.time() + INDEX_SEC
+    for size, path in sized:
+      ext = posixpath.splitext(path.lower())[1]
+      if ext == ".md" and posixpath.basename(path).lower() in self.session.instruction.lower():
+        data, _ = await self.gate.fetch(path)
+        self.brief += "\n" + (data or b"").decode("utf-8", "replace")
+      if ext not in clauses.READ:
+        if ext in clauses.LOOK:
+          unread.append(path)
+        continue
+      total += size
+      if size > MAX_INPUT_BYTES or total > MAX_ALL_BYTES or loop.time() > ends:
+        unread.append(path)
+        continue
+      data, _ = await self.gate.fetch(path)
+      try:
+        rows[path] = await asyncio.wait_for(
+            asyncio.to_thread(clauses.index_file, path, data or b""), 120)
+      except Exception:  # pylint: disable=broad-exception-caught
+        unread.append(path)
+        continue
+      if not rows[path]:
+        unread.append(path)
+    if not rows:
+      return
+    old = clauses.superseded(paths)
+    self.index = f"{WORK_DIR}/clauses.csv"
+    await self.session.write_file(self.index, clauses.to_csv(rows, old))
+    count = sum(map(len, rows.values()))
+    self.index_note = (
+        f"{self.index} holds the text of the {len(rows)} readable input files by clause,"
+        " table row and note (file, place, superseded, text); search it to find"
+        " requirements, and open the document itself before you rely on one."
+        + (" No text could be read from: " + ", ".join(unread[:30])
+           + ". Look at those yourself." if unread else ""))
+    await self.session.log(
+        f"read: {len(rows)} files, {count} clauses, {len(old)} superseded,"
+        f" {len(unread)} to look at")
+
+  # 2. The contract.
+
+  async def make_contract(self) -> None:
+    self.contract_asked = True
+    path = f"{WORK_DIR}/contract.json"
+    prompt = stages.contract_prompt(
+        self.session.instruction, WORK_DIR, self.index_note)
+    for n in range(2):
+      await self.turn(prompt, budget_sec=self.share(0.1))
+      data, _ = await self.gate.fetch(path)
+      self.contract = stages.load_json(data)
+      problems = stages.contract_problems(self.contract, self.brief)
+      if not problems:
+        break
+      prompt = stages.contract_fix_prompt(problems, WORK_DIR)
+    await self.session.log(
+        f"contract: {len(problems)} problem(s) left" + "".join(f"; {p}" for p in problems)[:600])
+    if not isinstance(self.contract, dict) or not isinstance(self.contract.get("files"), list):
+      self.contract = {}
+    self.contract["files"] = [f for f in self.contract.get("files", [])
+                              if isinstance(f, dict) and f.get("path")]
+    if self.contract.get("route") in stages.ROUTES:
+      self.route = self.contract["route"]
+    await self.session.log(f"contract: route {self.route}, {len(self.contract['files'])} file(s)")
+
+  # 3. The checks after the work.
+
+  async def saved_files(self) -> dict[str, bytes]:
+    out = {}
+    for path in self.deliverables:
+      data, _ = await self.gate.fetch(path)
+      if data:
+        out[path] = data
+    return out
+
+  async def work_problems(self) -> tuple[list[str], list[str]]:
+    """What code finds in the files and in the record: (problems, notices)."""
+    opened = await self.file_problems()
+    if opened is None:
+      await self.session.log("files: NOT CHECKED")
+    else:
+      await self.session.log(
+          f"files: {max(0, len(self.deliverables) - len(opened))} of"
+          f" {len(self.deliverables)} open")
+    problems, notices = list(opened or []), []
+    if self.contract.get("files") and self.deliverables:
+      found, notices = await asyncio.to_thread(
+          stages.file_problems, self.contract, await self.saved_files())
+      problems += found
+    if self.contract:
+      record = {}
+      for name in RECORD:
+        record[name], _ = await self.gate.fetch(f"{WORK_DIR}/{name}")
+      problems += stages.record_problems(self.contract, record)
+    return problems, notices
+
+  async def work_rounds(self) -> None:
+    told: set[str] = set()
+    for n in range(MAX_FILE_RETURNS + 1):
+      problems, notices = await self.work_problems()
+      notices = [x for x in notices if x not in told]
+      told.update(notices)
+      for p in problems + notices:
+        await self.session.log(f"work check {n + 1}: {p}"[:300])
+      if not problems and not notices or n == MAX_FILE_RETURNS:
+        return
+      why = self.may_start(MIN_TURN_SEC)
+      if why:
+        await self.session.log(f"work: not sent back, {why}")
+        return
+      await self.turn(
+          stages.return_prompt(problems, notices) if problems else
+          stages.return_prompt(["no failure, but see below"], notices),
+          budget_sec=self.share(CLOSE_SHARE))
+
+  # 4-6. Challenge, close and accept.
+
+  async def stamp(self) -> str:
+    """A fingerprint of the saved deliverables."""
+    files = await self.saved_files()
+    return hashlib.sha256(b"".join(
+        k.encode() + hashlib.sha256(v).digest() for k, v in sorted(files.items())
+    )).hexdigest() if files else ""
+
+  async def keep(self, name: str) -> None:
+    paths = " ".join(shlex.quote(p) for p in self.deliverables)
+    done = await self.session.exec(
+        f"mkdir -p {WORK_DIR}/kept && tar -P -chf {WORK_DIR}/kept/{name}.tar {paths}",
+        timeout_sec=300)
+    if done.get("exit_code") != 0:
+      raise RuntimeError(f"the version was not kept: {done.get('output')}"[:300])
+
+  async def restore(self, name: str) -> None:
+    done = await self.session.exec(
+        f"tar -P -xf {WORK_DIR}/kept/{name}.tar", timeout_sec=300)
+    if done.get("exit_code") != 0:
+      raise RuntimeError(f"the version was not put back: {done.get('output')}"[:300])
+
+  async def ask_checker(self, again: bool) -> dict[str, Any] | None:
+    path = f"{WORK_DIR}/challenge.json"
+    await self.quiet(f"rm -f {path}")
+    before = await self.stamp()
+    await self.keep("under_check")
+    result = None
+    try:
+      for few in (False, True):
+        await self.turn(
+            stages.challenge_prompt(self.session.instruction, WORK_DIR, self.index, again, few),
+            thread="check", budget_sec=self.share(CHALLENGE_SHARE))
+        data, _ = await self.gate.fetch(path)
+        result = stages.challenge_result(data)
+        if result and (again or result["caught"] >= 3):
+          break
+        if self.may_start(MIN_TURN_SEC):
+          break
+    finally:
+      if await self.stamp() != before:
+        await self.restore("under_check")
+        await self.session.log("challenge: the checker changed a deliverable; put it back")
+    if result:
+      await self.session.log(
+          f"challenge: {len(result['fail'])} failed or open, {len(result['better'])} better,"
+          f" objective {result['objective']}, {result['caught']} planted errors caught")
+      for f in result["fail"] + result["better"]:
+        await self.session.log("challenge: " + stages.finding_line(f)[:300])
+    else:
+      await self.session.log("challenge: no usable report")
+    return result
+
+  async def challenge_rounds(self) -> None:
+    direction = str((self.contract.get("objective") or {}).get("direction") or "")
+    for n in range(MAX_CLOSE + 1):
+      why = self.may_start(MIN_CHALLENGE_SEC)
+      if why:
+        await self.session.log(f"challenge: not started, {why}")
+        return
+      result = await self.ask_checker(again=n > 0)
+      if result is None:
+        return
+      ok, reason = stages.accept(self.best, result, direction)
+      if ok:
+        await self.keep("best")
+        self.best, self.best_stamp = result, await self.stamp()
+        self.best_message = self.session.final_message or ""
+      await self.session.log(f"accept: {'kept' if ok else 'rejected'}, {reason}")
+      findings = result["fail"] + result["better"]
+      if not findings or n == MAX_CLOSE or not ok:
+        return
+      why = self.may_start(MIN_CHALLENGE_SEC)
+      if why:
+        await self.session.log(f"close: not started, {why}")
+        return
+      before = await self.stamp()
+      await self.turn(stages.close_prompt(findings, WORK_DIR),
+                      budget_sec=self.share(CLOSE_SHARE))
+      problems, _ = await self.work_problems()
+      # files that no longer open are repaired once before they are judged
+      broken = await self.file_problems()
+      if broken:
+        await self.turn(files_prompt(broken[:20]), budget_sec=self.share(CLOSE_SHARE))
+      for p in problems:
+        await self.session.log(f"close check: {p}"[:300])
+      if await self.stamp() == before:
+        await self.session.log("close: the files did not change")
+        return
+
+  async def put_best_back(self) -> None:
+    """Delivers the best checked version if the files now on disk are not it."""
+    if self.best is None or await self.stamp() == self.best_stamp:
+      return
+    await self.restore("best")
+    self.session.final_message = self.best_message
+    await self.session.log("accept: the best checked version was put back")
 
   async def fallback(self) -> str:
     """A final message that claims only what is really on disk."""
@@ -436,24 +667,6 @@ class Flow:
     import gate  # pylint: disable=g-import-not-at-top
 
     return gate.Deliverable(path, "", [])
-
-  async def file_rounds(self, thread: str, returns: int) -> None:
-    for n in range(returns + 1):
-      problems = await self.file_problems()
-      if problems is None:
-        await self.session.log("files: NOT CHECKED")
-        return
-      await self.session.log(
-          f"files: {max(0, len(self.deliverables) - len(problems))} of"
-          f" {len(self.deliverables)} open"
-      )
-      if not problems or n == returns:
-        return
-      why = self.may_start(MIN_TURN_SEC)
-      if why:
-        await self.session.log(f"files: not sent back, {why}")
-        return
-      await self.turn(files_prompt(problems[:20]), thread=thread)
 
   # Developer runs: save a draft, or start from a saved one.
 

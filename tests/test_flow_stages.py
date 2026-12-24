@@ -1,6 +1,8 @@
 """The stages in flow.py, with a fake session and a scripted agent."""
+import json
 import asyncio
 import base64
+import re
 import os
 import pathlib
 import tarfile
@@ -18,7 +20,7 @@ class Session:
     self.instruction, self.workdir = instruction, "/app"
     self.files, self.left = dict(files or {}), left
     self.mcp_servers, self.final_message = list(servers), ""
-    self.logs, self.commands = [], []
+    self.logs, self.commands, self.kept = [], [], {}
 
   def time_left(self):
     return self.left
@@ -32,6 +34,17 @@ class Session:
       hit = [p for p in self.files if p.startswith("/app/output/")
              or p.endswith("Memo_Of_Record.docx")]
       return {"exit_code": 0, "output": "\n".join(hit)}
+    m = re.search(r"tar -P -chf (\S+/kept/\S+) (.*)", command)
+    if m:
+      self.kept[m[1]] = {p: self.files[p] for p in m[2].split() if p in self.files}
+    m = re.search(r"tar -P -xf (\S+/kept/\S+)", command)
+    if m:
+      self.files.update(self.kept[m[1]])
+    if command.startswith("rm -f "):
+      self.files.pop(command.split()[2], None)
+    if command.startswith("find -L"):
+      return {"exit_code": 0, "output": "\n".join(
+          f"{len(d)}\t{p}" for p, d in self.files.items() if p.startswith("/app/in/"))}
     if "tar --null" in command:
       out = io.BytesIO()
       with tarfile.open(fileobj=out, mode="w") as t:
@@ -57,10 +70,25 @@ class Session:
 TASK = "Check the slab. Write your memo to /app/out/memo.md and the data to /app/out/data.json."
 
 
-def run(session, script, tokens=0, **env):
+MEMO = {"route": "memo", "questions": ["q"], "files": [
+    {"path": "/app/out/memo.md"}, {"path": "/app/out/data.json"}]}
+DECIDED = (b"question,governing_record,facts,conflicts,missing,conclusion,result,who_acts\n"
+           b"q,log,1,,,yes,SETTLED,\n")
+
+
+def run(session, script, tokens=0, contract=MEMO, **env):
+  """Runs the flow; `script` sees the turns after the contract."""
   calls = []
 
   async def turn(prompt, thread="main", budget_sec=None):
+    if "Step 1 only" in prompt:
+      session.contract_prompt = prompt
+      session.files["/tmp/ple/contract.json"] = json.dumps(contract).encode()
+      if contract["route"] == "memo":
+        session.files["/tmp/ple/decisions.csv"] = DECIDED
+      return
+    if "contract.json does not match" in prompt:
+      return
     calls.append((thread, prompt, budget_sec))
     script(session, len(calls), thread)
 
@@ -84,14 +112,14 @@ class Stages(unittest.TestCase):
     s = Session(TASK)
     calls = run(s, good)
     self.assertEqual([c[0] for c in calls], ["main"])
-    self.assertIn(TASK, calls[0][1])
-    self.assertIn("Working rules", calls[0][1])
+    self.assertIn(TASK, s.contract_prompt)
+    self.assertIn("decisions.csv", calls[0][1])
     self.assertEqual(s.final_message, "summary 1")
     self.assertIn("files: 2 of 2 open", s.logs)
 
   def test_time_is_kept_for_repairs(self):
-    self.assertEqual(run(Session(TASK, left=20000), good)[0][2], 18200)
-    self.assertEqual(run(Session(TASK, left=1000), good)[0][2], 800)
+    self.assertEqual(run(Session(TASK, left=20000), good)[0][2], 12000)
+    self.assertEqual(run(Session(TASK, left=1000), good)[0][2], 400)
 
   def test_missing_file_is_sent_back_at_most_twice(self):
     def script(session, n, thread):
