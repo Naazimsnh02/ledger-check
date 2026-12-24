@@ -233,6 +233,10 @@ BASIC_RULES = """\
   outdated or contradicted. Then give no number or approval in its place: say what
   is missing, what that prevents and who must supply it, and settle everything that
   does not depend on it.
+- Give every check, screen or question its own explicit result. When the data a
+  check needs is not on file, its result is inconclusive: do not work out a pass from
+  indirect evidence or put a similar record in its place. Name the missing record, and
+  apply what the governing procedure says for that case.
 - Where the task sets a schema, template or hard limits, meet all of them exactly
   before improving anything else, and add no text a strict format does not allow.
 - Where a file lists the requirements you applied with their sources, treat a
