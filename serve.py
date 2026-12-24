@@ -192,7 +192,8 @@ How to work:
 - Write each deliverable exactly where and in the format the instruction asks (path, file name, file type), early, and
   improve it as you go. Check that it opens and holds what was asked.
 - You have about {minutes} minutes. Leave time to finish the deliverables.
-- End with a short summary of what you delivered and where, the key results, and any assumptions you made.
+- End with a short summary of what you delivered and where, the key results, and any assumptions you made, unless the
+  task sets the exact form of the final message.
 """
 
 
@@ -412,7 +413,8 @@ class Stream:
           error=redact(str(result.get("error") or ""))[:4096],
           usage={k: usage[k] for k in ("input_tokens", "output_tokens", "cache_read_tokens")
                  if isinstance(usage, dict) and isinstance(usage.get(k), int)})
-    done = self.result and out["status"] == "SUCCESS"
+    done = self.result and out["status"] == "SUCCESS" and bool(
+        (out["response"] or "").strip() or out["answered"])
     if is_main(out["thread"]) and (
         done if self.kept else kind == "agent_response" or self.result):
       self.session.final_message = final_message([out]) or self.session.final_message

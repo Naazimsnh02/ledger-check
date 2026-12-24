@@ -45,14 +45,15 @@ class FinalMessageTest(unittest.TestCase):
 class AnswerSurvivesTest(unittest.TestCase):
   """A turn that is cut off must not replace an earlier complete answer."""
 
-  def play(self, kept, status):
+  def play(self, kept, status, response="New summary."):
     session = types.SimpleNamespace(final_message=kept)
     stream = serve.Stream(session, "main", kept)
     events = [{"step_update": {"step_type": "agent_response", "step_index": 1,
-                               "text_delta": "Now fixing the file"}}]
+                               "text_delta": "Now fixing the file"}},
+              {"step_update": {"step_type": "tool", "state": "DONE"}}]
     if status:
       events.append({"event": "result", "result": {
-          "status": status, "response": "New summary."}})
+          "status": status, "response": response}})
     for event in events:
       asyncio.run(stream.feed(json.dumps(event).encode()))
     return session.final_message
@@ -60,6 +61,9 @@ class AnswerSurvivesTest(unittest.TestCase):
   def test_cut_off_or_failed_repair_keeps_the_answer(self):
     self.assertEqual(self.play("Summary.", None), "Summary.")
     self.assertEqual(self.play("Summary.", "ERROR"), "Summary.")
+
+  def test_a_finish_without_an_answer_keeps_it(self):
+    self.assertEqual(self.play("42", "SUCCESS", ""), "42")
 
   def test_completed_repair_replaces_it(self):
     self.assertEqual(self.play("Summary.", "SUCCESS"), "New summary.")

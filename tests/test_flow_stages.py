@@ -156,6 +156,27 @@ class Stages(unittest.TestCase):
     text = "Save the script at other/run.py. Save the model to /app/output/m.ifc."
     self.assertEqual(flow.deliverable_paths(text, "/app"), ["/app/output/m.ifc"])
 
+  def test_names_and_folders_together(self):
+    paths = lambda t: flow.deliverable_paths(t, "/app")
+    self.assertEqual(paths("Save a document named Memo.docx in output/"),
+                     ["/app/output/Memo.docx"])
+    self.assertEqual(paths("Save your files under `output/`. Write Memo.docx."),
+                     ["/app/output/Memo.docx"])
+    self.assertEqual(paths("Write Memo.docx and stop."), ["/app/Memo.docx"])
+    self.assertEqual(flow.named_files(
+        "Return a document named Memo.docx and a spreadsheet named Data.xlsx."),
+        ["Memo.docx", "Data.xlsx"])
+    self.assertEqual(flow.named_files(
+        "Return a memo based on the file named Data.xlsx."), [])
+
+  def test_a_folder_is_not_reported_as_saved(self):
+    s = Session(TASK)
+    async def read(path):
+      return {"ok": False, "error": "it is a directory"}
+    s.read_result = read
+    run(s, lambda *_: None)
+    self.assertNotIn("Files saved", s.final_message)
+
   def test_fallback_claims_only_what_exists(self):
     s = Session(TASK)
     run(s, lambda *_: None)

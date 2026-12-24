@@ -136,7 +136,9 @@ def deliverable_paths(instruction: str, workdir: str = "") -> list[str]:
       stem = name[: -(len(ext) + 1)]
       if stem.endswith(".") or not re.search(r"[A-Za-z]", stem):
         continue
-      path = posixpath.normpath(posixpath.join(workdir, name))
+      follows = _IN_FOLDER.match(instruction, match.end())
+      folder = follows.group(1) if follows else output_folder(instruction, workdir)
+      path = posixpath.normpath(posixpath.join(workdir, folder, name))
       if path in relative or path in found:
         continue
       before = instruction[max(0, match.start() - 300) : match.start()]
@@ -171,9 +173,17 @@ _FOLDER = re.compile(
 )
 # "Return your work as a single Word document named Memo.docx".
 _NAMED = re.compile(
-    r"\b(?:return|deliver|submit|provide|issue|produce|write|save)\b[^.\n]{0,160}?"
     r"\b(?:named|called|titled)\s+[`\"']?([A-Za-z0-9][\w\-]*(?:\.[\w\-]+)*"
     r"\.([A-Za-z][A-Za-z0-9]{1,5}))\b",
+    re.IGNORECASE,
+)
+_HAND_OVER = re.compile(
+    r"\b(?:return|deliver|submit|provide|issue|produce|write|save)\b", re.IGNORECASE
+)
+# "report.xlsx in output/": the folder that follows a bare name.
+_IN_FOLDER = re.compile(
+    r"[`\"']?\s+(?:in|under|into|inside|to)\s+(?:the\s+)?`?"
+    r"((?:/|\./)?(?:[\w\-]+/)+)`?(?=[\s.,;)]|$)",
     re.IGNORECASE,
 )
 
@@ -193,10 +203,17 @@ def output_folder(instruction: str, workdir: str = "") -> str:
 
 def named_files(instruction: str) -> list[str]:
   """Deliverables given by file name only, with no folder."""
-  return list(dict.fromkeys(
-      m.group(1) for m in _NAMED.finditer(instruction)
-      if m.group(2).lower() in _BARE_EXTS
-  ))
+  names = []
+  for match in _NAMED.finditer(instruction):
+    if match.group(2).lower() not in _BARE_EXTS:
+      continue
+    before = instruction[max(0, match.start() - 300) : match.start()]
+    ends = list(_SENTENCE_END.finditer(before))
+    sentence = before[ends[-1].end() :] if ends else before
+    verbs = list(_HAND_OVER.finditer(sentence))
+    if verbs and not _INPUT_LEAD.search(sentence[verbs[-1].end() :]):
+      names.append(match.group(1))
+  return list(dict.fromkeys(names))
 
 
 BASIC_RULES = """\
@@ -206,12 +223,17 @@ BASIC_RULES = """\
 - Check what the request and the project's own documents take for granted against
   the governing source: current revision, drawings, raw data, applicable limits. A
   statement in a record is a claim until its source supports it.
-- Decide every point the evidence settles, and say so firmly. When a record that a
-  conclusion needs is missing, outdated, conflicting or unconfirmed, do not put a
-  number, a pass or an approval in its place, not even a provisional one. Say what
-  is missing, what that prevents, who must supply it, and hold or condition only
-  the conclusions that depend on it. "This cannot be confirmed, because ..." is a
-  definite answer, also when the task asks for a call one way or the other.
+- Decide every point the evidence settles, and say so firmly. A design, calculation
+  or file the task orders is always delivered complete, with the assumptions it
+  needed stated. A statement about what exists, was tested, is available or is
+  approved is different: when the record behind it is missing, outdated,
+  conflicting or unconfirmed, do not put a number, a pass or an approval in its
+  place, not even a provisional one. Say what is missing, what that prevents and
+  who must supply it, and hold or condition only what depends on it. "This cannot
+  be confirmed, because ..." is a definite answer, also when the task asks for a
+  call one way or the other.
+- Where the task sets a schema, template or hard limits, meet all of them exactly
+  before improving anything else, and add no text a strict format does not allow.
 - Give each conclusion with its evidence: source and place in it, the values with
   units, the limit it is compared with, and what the records do not contain when
   that matters. Keep verified facts, calculations and assumptions apart.
@@ -314,7 +336,7 @@ class Flow:
         if type(exc).__name__ == "Cancelled":
           raise
         continue
-      if data or reason:
+      if data or reason.startswith("too large"):
         there.append(path)
     if there:
       return f"Files saved: {', '.join(there)}. No closing summary was written."
