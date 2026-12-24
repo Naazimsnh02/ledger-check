@@ -68,6 +68,9 @@ _INPUT_LEAD = re.compile(
     r"provided in|found in|described in|in accordance with)\b",
     re.IGNORECASE,
 )
+# "One self-contained Python script at output/solution.py that builds ..."
+_MADE_AT = re.compile(r"\b(?:one|a|an)\s+[\w\- ]{0,60}\b(?:script|file|model|report|"
+                      r"memo|document|workbook)\s+(?:at|in)\s+`?$", re.IGNORECASE)
 _OPTIONAL = re.compile(r"\b(?:optional(?:ly)?|you may|if you wish|may also)\b",
                        re.IGNORECASE)
 # A heading or label line that introduces a list of outputs.
@@ -123,7 +126,7 @@ def deliverable_paths(instruction: str, workdir: str = "") -> list[str]:
     verbs = list(_WRITE.finditer(sentence))
     if verbs and not _INPUT_LEAD.search(sentence[verbs[-1].end() :]):
       bucket.append(path)
-    elif _under_output_heading(instruction, match.start()):
+    elif _under_output_heading(instruction, match.start()) or _MADE_AT.search(before):
       bucket.append(path)
   if workdir and workdir != "/":
     for match in _BARE_FILE.finditer(instruction):

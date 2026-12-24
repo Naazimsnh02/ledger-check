@@ -156,6 +156,12 @@ class Stages(unittest.TestCase):
     text = "Save the script at other/run.py. Save the model to /app/output/m.ifc."
     self.assertEqual(flow.deliverable_paths(text, "/app"), ["/app/output/m.ifc"])
 
+  def test_a_script_asked_for_at_a_path(self):
+    text = ("One self-contained Python script at output/run.py that builds it."
+            " Write the model to /app/output/m.ifc.")
+    self.assertEqual(flow.deliverable_paths(text, "/app"),
+                     ["/app/output/m.ifc", "/app/output/run.py"])
+
   def test_names_and_folders_together(self):
     paths = lambda t: flow.deliverable_paths(t, "/app")
     self.assertEqual(paths("Save a document named Memo.docx in output/"),
