@@ -127,7 +127,7 @@ def _sheet_names(data: bytes) -> set[str] | None:
 
   try:
     book = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
-    return {_norm(v) for s in book for row in s.iter_rows(max_row=2000, values_only=True)
+    return {_norm(n) for n in book.sheetnames} | {_norm(v) for s in book for row in s.iter_rows(max_row=2000, values_only=True)
             for v in row if isinstance(v, str)}
   except Exception:  # pylint: disable=broad-exception-caught
     return None

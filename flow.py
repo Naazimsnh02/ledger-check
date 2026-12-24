@@ -299,6 +299,7 @@ class Flow:
     self.contract: dict[str, Any] = {}
     self.contract_asked = False
     self.route = "calculation"
+    self.unopened = False
     self.best: dict[str, Any] | None = None
     self.best_stamp = self.best_message = ""
 
@@ -441,6 +442,7 @@ class Flow:
   async def work_problems(self) -> tuple[list[str], list[str]]:
     """What code finds in the files and in the record: (problems, notices)."""
     opened = await self.file_problems()
+    self.unopened = bool(opened)
     if opened is None:
       await self.session.log("files: NOT CHECKED")
     else:
@@ -461,6 +463,7 @@ class Flow:
 
   async def work_rounds(self) -> None:
     told: set[str] = set()
+    last: list[str] = []
     for n in range(MAX_FILE_RETURNS + 1):
       problems, notices = await self.work_problems()
       notices = [x for x in notices if x not in told]
@@ -469,6 +472,10 @@ class Flow:
         await self.session.log(f"work check {n + 1}: {p}"[:300])
       if not problems and not notices or n == MAX_FILE_RETURNS:
         return
+      if n and problems == last and not notices and not self.unopened:
+        await self.session.log("work: the same findings again, not sent back twice")
+        return
+      last = problems
       why = self.may_start(MIN_TURN_SEC)
       if why:
         await self.session.log(f"work: not sent back, {why}")

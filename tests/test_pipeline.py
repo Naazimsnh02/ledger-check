@@ -82,6 +82,17 @@ class Files(unittest.TestCase):
     self.assertIn("MISSING plan.csv", stages.file_problems(c, {})[0])
 
 
+  def test_a_sheet_name_counts_as_present(self):
+    import openpyxl
+    book, out = openpyxl.Workbook(), io.BytesIO()
+    book.active.title = "cost_ledger"
+    book.save(out)
+    c = {"files": [{"path": "b.xlsx", "fields": ["cost_ledger", "total"]}]}
+    said = " ".join(stages.file_problems(c, {"b.xlsx": out.getvalue()})[0])
+    self.assertIn("total", said)
+    self.assertNotIn("cost_ledger", said)
+
+
 class Record(unittest.TestCase):
 
   def problems(self, checks=CHECKS, search=SEARCH):
@@ -119,6 +130,10 @@ class Loop(unittest.TestCase):
     s, threads = self.go(scripted([report()]))
     self.assertEqual(threads, ["main", "check"])
     self.assertEqual(s.final_message, "summary 1")
+
+  def test_an_unsettled_finding_is_sent_back_once(self):
+    s, threads = self.go(scripted([report()], checks=CHECKS.replace(b"RINSE,PASS", b"RINSE,OPEN")))
+    self.assertEqual(threads, ["main", "main", "check"])
 
   def test_a_fix_is_kept(self):
     better = PLAN.replace(b"70", b"72")
