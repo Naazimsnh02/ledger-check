@@ -93,7 +93,7 @@ def run(session, script, tokens=0, contract=MEMO, **env):
     calls.append((thread, prompt, budget_sec))
     script(session, len(calls), thread)
 
-  keys = ("PLE_DRAFT_SAVE_DIR", "PLE_DRAFT_LOAD_DIR")
+  keys = ("PLE_DRAFT_SAVE_DIR", "PLE_DRAFT_LOAD_DIR", "PLE_FLOW")
   clean = {k: v for k, v in os.environ.items() if k not in keys}
   with mock.patch.dict(os.environ, {**clean, **env}, clear=True):
     f = flow.Flow(session, gate.Gate(session), turn, lambda: tokens)
@@ -228,6 +228,27 @@ class Stages(unittest.TestCase):
       s = Session(TASK)
       self.assertEqual(run(s, good, PLE_DRAFT_LOAD_DIR=tmp), [])
       self.assertEqual(s.final_message, "summary 1")
+
+
+class Plain(unittest.TestCase):
+  """PLE_FLOW=plain: the work, then the file check, and nothing else."""
+
+  def test_one_turn_when_the_files_open(self):
+    s = Session(TASK, files={"/app/in/spec.md": b"3.2 Copper 1.0 mg/L\n"})
+    calls = run(s, good, PLE_FLOW="plain")
+    self.assertEqual(calls, [("main", flow.draft_prompt(TASK), 18000)])
+    self.assertFalse(hasattr(s, "contract_prompt"))
+    self.assertNotIn("/tmp/ple/clauses.csv", s.files)
+    self.assertEqual(s.final_message, "summary 1")
+
+  def test_missing_files_are_sent_back_at_most_twice(self):
+    calls = run(Session(TASK), lambda s, n, t: None, PLE_FLOW="plain")
+    self.assertEqual([c[0] for c in calls], ["main"] * 3)
+    self.assertIn("/app/out/data.json", calls[1][1])
+    self.assertNotIn("record", calls[1][1])
+
+  def test_unknown_flow_is_refused(self):
+    self.assertRaises(ValueError, run, Session(TASK), good, PLE_FLOW="simple")
 
 
 if __name__ == "__main__":

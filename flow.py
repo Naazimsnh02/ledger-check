@@ -18,6 +18,9 @@ conversation.
   6. accept     Code keeps the version with fewest failures and puts it back
                 when a later one is worse, or when a stage breaks.
 
+`PLE_FLOW=plain` runs one work turn and the check that the files asked for are
+there and open (at most two returns), without contract, record and challenge.
+
 Everything here is general: no task is named, and no grader or reference
 answer is ever read.
 
@@ -244,6 +247,8 @@ MAX_CLOSE = 2
 MIN_CHALLENGE_SEC = 1500
 # Share of the time left that each stage may use.
 WORK_SHARE, CHALLENGE_SHARE, CLOSE_SHARE = 0.6, 0.5, 0.6
+# In the plain flow only the file check follows the work.
+PLAIN_SHARE = 0.9
 # Input files read for the clause index.
 MAX_INPUTS, MAX_INPUT_BYTES, MAX_ALL_BYTES = 400, 80 << 20, 300 << 20
 INDEX_SEC = 420
@@ -281,6 +286,10 @@ class Flow:
   ):
     self.session, self.gate, self.turn = session, gate, turn
     self.tokens = tokens
+    mode = os.environ.get("PLE_FLOW") or "v2"
+    if mode not in ("v2", "plain"):
+      raise ValueError(f"PLE_FLOW must be v2 or plain, not {mode!r}")
+    self.plain = mode == "plain"
     self.deliverables = deliverable_paths(
         session.instruction, session.workdir or ""
     )
@@ -313,6 +322,11 @@ class Flow:
     await self.quiet(f"mkdir -p {WORK_DIR} && touch {MARKER}")
     if self.load_dir:
       await self.load_draft()
+    elif self.plain:
+      await self.turn(draft_prompt(session.instruction),
+                      budget_sec=self.share(PLAIN_SHARE))
+      await self.work_rounds()
+      await self.save_draft()
     else:
       await self.guarded("read", self.read_inputs())
       await self.guarded("contract", self.make_contract())
@@ -481,6 +495,7 @@ class Flow:
         await self.session.log(f"work: not sent back, {why}")
         return
       await self.turn(
+          files_prompt(problems[:20]) if self.plain else
           stages.return_prompt(problems, notices) if problems else
           stages.return_prompt(["no failure, but see below"], notices),
           budget_sec=self.share(CLOSE_SHARE))

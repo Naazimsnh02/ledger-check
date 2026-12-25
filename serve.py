@@ -25,6 +25,9 @@ Runs that lose their connection before answering, hit a rate limit, or produce
 no output for `STALL_SEC` seconds are automatically resumed in the same
 conversation (up to `MAX_RUNS` total runs).
 
+With `PLE_ENGINE=claude` the same session runs on the Claude Code CLI instead
+(claude_cli.py, ENGINE_CLAUDE.md).
+
 `flow.Flow` runs the stages: the work, then the file check (see flow.py).
 
 Based on the kit's agy-gemini sample and on ple-agy-harness by kuotunyu, both
@@ -46,6 +49,7 @@ import tempfile
 import time
 from typing import Any
 
+import claude_cli
 import documents
 import flow
 import gate
@@ -135,7 +139,8 @@ TRANSPORT = re.compile(
 BAD_INPUT = re.compile(
     r"Unable to process input|media data is empty|"
     r"corrupted, or malformed|exceeds the maximum number of tokens|"
-    r"context length|prompt is too long",
+    r"context length|prompt is too long|"
+    r"Could not process image|No conversation found",
     re.IGNORECASE,
 )
 FRESH_START = (
@@ -153,6 +158,21 @@ RATE_LIMIT = re.compile(
     r"Error 429\b|Error 5\d\d\b[\s\S]*?(?:RateLimitError|RESOURCE_EXHAUSTED|"
     r"Resource exhausted|resource_exhausted|Too Many Requests|Quota exceeded|"
     r"throttled|\b429\b)",
+    re.IGNORECASE,
+)
+# An account that is out of quota: waiting a few minutes does not help, so the
+# turn ends at once and no other turn starts.
+QUOTA = re.compile(r"Individual quota reached", re.IGNORECASE)
+CLAUDE_QUOTA = re.compile(
+    r"usage limit|rate.?limit|\b429\b|quota|hit your .{0,60}(?:limit|budget)|"
+    r"spend limit|credit balance|out of .{0,20}(?:usage|credits)|temporarily limiting requests",
+    re.IGNORECASE,
+)
+# A lost connection or a failure of the service, as Claude Code words it.
+CLAUDE_TRANSIENT = re.compile(
+    r"API Error: 5\d\d\b|\b5(?:00|02|03|04|29)\b|overloaded|high load|server error|"
+    r"connection (?:error|closed|lost|reset)|unable to connect|ECONNRESET|ECONNREFUSED|"
+    r"ETIMEDOUT|EAI_AGAIN|socket hang up|fetch failed|timed out|stream(?:ing)? .{0,40}ended",
     re.IGNORECASE,
 )
 # a transient server-side failure that is not reported as a rate limit
@@ -182,15 +202,18 @@ tools: []
 # System Prompt
 You are an engineering agent. The task's files are in a remote Linux container with no internet access; your local
 workspace is empty and is not where the work happens. Act on the container only through the tools of the `{bridge}`
-server: `mcp_{bridge}_shell` runs bash there (each call starts in {workdir}), `mcp_{bridge}_read_file`,
-`mcp_{bridge}_write_file` and `mcp_{bridge}_edit_file` read and change its files;
-`mcp_{bridge}_read_document` reads PDF, Office and email text, and `mcp_{bridge}_view` shows a page or drawing, zoomed. Paths are container paths. {apps}
+server: `{tool}shell` runs bash there (each call starts in {workdir}), `{tool}read_file`,
+`{tool}write_file` and `{tool}edit_file` read and change its files;
+`{tool}read_document` reads PDF, Office and email text, and `{tool}view` shows a page or drawing, zoomed. Paths are container paths. {apps}
 
 How to work:
 - Read the whole instruction first, then inspect the files it points to before deciding anything.
 - Work in small, verified steps. Run calculations with python3 in the container rather than by hand.
-- Write each deliverable exactly where and in the format the instruction asks (path, file name, file type), early, and
-  improve it as you go. Check that it opens and holds what was asked.
+- Write each deliverable exactly where and in the format the instruction asks (path, file name, file type).
+- Save a complete, valid first version of every required deliverable early, before you refine anything. Then improve it
+  in steps, and after each step check that the saved file still opens and holds everything that was asked.
+- Give every script, solver or search you run a time limit of a few minutes and make it print its progress. Never start
+  a long job that runs silently; split it, or save the best result so far and continue from it.
 - You have about {minutes} minutes. Leave time to finish the deliverables.
 - End with a short summary of what you delivered and where, the key results, and any assumptions you made, unless the
   task sets the exact form of the final message.
@@ -215,6 +238,14 @@ def prompt_input(prompt: str) -> tuple[list[str], bytes | None]:
   return ["--input-format", "stream-json", "-p="], (
       json.dumps(message) + "\n"
   ).encode()
+
+
+def engine() -> str:
+  """The CLI that runs the agent: `agy` (default) or `claude`."""
+  name = os.environ.get("PLE_ENGINE") or "agy"
+  if name not in ("agy", "claude"):
+    raise ValueError(f"PLE_ENGINE must be agy or claude, not {name!r}")
+  return name
 
 
 def custom_model() -> tuple[str, dict[str, Any]] | None:
@@ -332,7 +363,8 @@ def redact(message: str) -> str:
   """Filter before stderr or model errors reach any log."""
   message = re.sub(r"http://127\.0\.0\.1:\d+/[a-f0-9]{32}", "[relay]", message)
   for name in ("GEMINI_API_KEY", "MODEL_API_KEY", "OPENAI_API_KEY",
-               "ANTHROPIC_API_KEY", "TASK_RELAY_URL"):
+               "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
+               "CLAUDE_CODE_OAUTH_TOKEN", "TASK_RELAY_URL"):
     value = os.environ.get(name)
     if value:
       message = message.replace(value, "[redacted]")
@@ -362,7 +394,8 @@ class Stream:
                     error=None, usage={}, tools=collections.Counter(), texts=[],
                     answered=False, ended_on_error=True)
 
-  async def feed(self, line: bytes):
+  def read(self, line: bytes) -> dict[str, Any] | None:
+    """Notes the activity, keeps the line if asked to, and returns its event."""
     self.last = time.monotonic()
     if KEEP_STREAMS and len(line) < TAIL_BYTES:
       while self.tail and (self.size + len(line) + 1 > TAIL_BYTES
@@ -373,8 +406,21 @@ class Stream:
     try:
       event = json.loads(line)
     except (ValueError, RecursionError):
-      return
-    if not isinstance(event, dict):
+      return None
+    return event if isinstance(event, dict) else None
+
+  def publish(self, spoke: bool) -> None:
+    """Updates the task's final message from the main conversation."""
+    out = self.run
+    done = self.result and out["status"] == "SUCCESS" and bool(
+        (out["response"] or "").strip() or out["answered"])
+    if is_main(out["thread"]) and (
+        done if self.kept else spoke or self.result):
+      self.session.final_message = final_message([out]) or self.session.final_message
+
+  async def feed(self, line: bytes):
+    event = self.read(line)
+    if event is None:
       return
     out = self.run
     step = event.get("step_update")
@@ -413,11 +459,7 @@ class Stream:
           error=redact(str(result.get("error") or ""))[:4096],
           usage={k: usage[k] for k in ("input_tokens", "output_tokens", "cache_read_tokens")
                  if isinstance(usage, dict) and isinstance(usage.get(k), int)})
-    done = self.result and out["status"] == "SUCCESS" and bool(
-        (out["response"] or "").strip() or out["answered"])
-    if is_main(out["thread"]) and (
-        done if self.kept else kind == "agent_response" or self.result):
-      self.session.final_message = final_message([out]) or self.session.final_message
+    self.publish(kind == "agent_response")
 
   def finish(self, done, stopped=False):
     out = self.run
@@ -431,8 +473,125 @@ class Stream:
     return out
 
 
-def run_line(index: int, run: dict[str, Any]) -> str:
-  """One log line with what a single agy run cost and did."""
+class ClaudeStream(Stream):
+  """One Claude Code run: its `stream-json` events, read into the same `run`."""
+
+  def __init__(self, session, thread, kept=""):
+    super().__init__(session, thread, kept)
+    self.message = None  # id of the message now arriving, one block per event
+    self.seen: dict[str, dict[str, int]] = {}  # usage by message id
+
+  @staticmethod
+  def tokens(usage: Any) -> dict[str, int]:
+    """Claude counts cache reads and writes apart from `input_tokens`."""
+    if not isinstance(usage, dict):
+      return {}
+    n = {k: usage[k] if isinstance(usage.get(k), int) else 0 for k in (
+        "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens",
+        "output_tokens")}
+    return {"input_tokens": n["input_tokens"] + n["cache_creation_input_tokens"],
+            "output_tokens": n["output_tokens"],
+            "cache_read_tokens": n["cache_read_input_tokens"]}
+
+  async def feed(self, line: bytes):
+    event = self.read(line)
+    if event is None or event.get("parent_tool_use_id"):
+      return
+    out, kind, spoke = self.run, event.get("type"), False
+    message = event.get("message")
+    message = message if isinstance(message, dict) else {}
+    if kind == "system" and event.get("subtype") == "init":
+      sid = event.get("session_id")
+      if isinstance(sid, str) and len(sid) <= 4096:
+        out["conversation"] = sid
+      out["model"] = event.get("model")
+      down = [f"{s.get('name')} {s.get('status')}" for s in event.get("mcp_servers") or []
+              if isinstance(s, dict) and s.get("status") != "connected"]
+      down += [f"{s.get('name')} skipped: {s.get('message')}"
+               for s in event.get("mcp_server_errors") or [] if isinstance(s, dict)]
+      if down:
+        await self.session.log(redact("claude: MCP server not connected: "
+                                      + "; ".join(down))[:1000])
+    elif kind == "system" and event.get("subtype") == "api_retry":
+      await self.session.log(
+          f"claude: API retry {event.get('attempt')} of {event.get('max_retries')}"
+          f" ({event.get('error')}, status {event.get('error_status')})")
+    elif kind == "rate_limit_event":
+      info = event.get("rate_limit_info")
+      if isinstance(info, dict) and info.get("status") == "rejected":
+        out["limited"] = True
+        await self.session.log(f"claude: {info.get('rateLimitType')} usage limit"
+                               f" reached, resets at {info.get('resetsAt')}")
+    elif kind == "assistant":
+      if event.get("error") or message.get("model") == "<synthetic>":
+        # the CLI's own notice of an error, not something the model said
+        out["ended_on_error"], out["answered"] = True, False
+        if event.get("error") in ("rate_limit", "billing_error"):
+          out["limited"] = True
+        return
+      mid = str(message.get("id"))
+      self.seen[mid] = self.tokens(message.get("usage"))
+      if self.message != mid:
+        self.message, self.answer = mid, ""
+      out["ended_on_error"] = False
+      for block in message.get("content") or []:
+        if not isinstance(block, dict):
+          continue
+        if block.get("type") == "text":
+          spoke = True
+          self.answer = (self.answer + str(block.get("text") or ""))[-ANSWER_LIMIT:]
+          if self.answer.strip():
+            out["texts"] = [self.answer]
+            out["answered"] = True
+        elif block.get("type") == "tool_use":
+          out["tools"][str(block.get("name") or "?")[:256]] += 1
+          out["answered"] = False
+    elif kind == "user":
+      out["answered"] = False
+    elif kind == "result":
+      self.result = True
+      text = event.get("result")
+      text = text if isinstance(text, str) else ""
+      failed = bool(event.get("is_error")) or event.get("subtype") != "success"
+      out["status"] = "ERROR" if failed else "SUCCESS"
+      if failed:
+        errors = event.get("errors")
+        errors = [str(e) for e in errors] if isinstance(errors, list) else []
+        code = event.get("api_error_status")
+        out["error"] = redact("; ".join(
+            x for x in [text, *errors, f"status {code}" if code else ""] if x)
+            or str(event.get("subtype")))[:4096]
+        out["ended_on_error"] = True
+      else:
+        out["response"], out["error"] = text[-ANSWER_LIMIT:], ""
+        out["ended_on_error"] = False
+      out["usage"] = self.tokens(event.get("usage"))
+      cost = event.get("total_cost_usd")
+      if isinstance(cost, (int, float)):
+        out["total_cost_usd"] = cost
+    self.publish(spoke)
+
+  def finish(self, done, stopped=False):
+    out = super().finish(done, stopped)
+    if not self.result and self.seen:
+      # stopped before the closing totals: at least what the messages reported
+      out["usage"] = {k: sum(u.get(k, 0) for u in self.seen.values()) for k in (
+          "input_tokens", "output_tokens", "cache_read_tokens")}
+    out["transient"] = bool(CLAUDE_TRANSIENT.search(str(out["error"] or "")))
+    return out
+
+
+def out_of_quota(run: dict[str, Any], name: str = "agy") -> bool:
+  """True for a run that failed because the account's limit is used up."""
+  if run["status"] not in ("ERROR", "ABNORMAL"):
+    return False
+  error = str(run.get("error") or "") + "\n" + str(run.get("stderr") or "")
+  return bool(run.get("limited") or QUOTA.search(error)
+              or (name == "claude" and CLAUDE_QUOTA.search(error)))
+
+
+def run_line(index: int, run: dict[str, Any], name: str = "agy") -> str:
+  """One log line with what a single agy or claude run cost and did."""
   usage = run["usage"]
 
   def count(key: str) -> int:
@@ -441,11 +600,15 @@ def run_line(index: int, run: dict[str, Any]) -> str:
 
   tools = run["tools"]
   top = ", ".join(f"{name} {n}" for name, n in tools.most_common(4))
+  cost = run.get("total_cost_usd")
   return (
-      f"agy run {index} ({run.get('thread') or 'main'}): status"
+      f"{name} run {index} ({run.get('thread') or 'main'}): status"
       f" {run['status']}, input {count('input_tokens')}, cache"
       f" {count('cache_read_tokens')}, output {count('output_tokens')},"
       f" {sum(tools.values())} tool call(s)" + (f" ({top})" if top else "")
+      # Claude Code's own estimate; a resumed session's earlier runs are in it
+      + (f", session cost ${cost:.4f}" if cost is not None else "")
+      + (f", model {run['model']}" if run.get("model") else "")
   )
 
 
@@ -554,7 +717,8 @@ def resume_wait(run: dict[str, Any], stalled: bool, n: int) -> float | None:
     return backoff
   if BAD_INPUT.search(error) and run["ended_on_error"] and not abnormal:
     return 0
-  if TRANSIENT_5XX.search(error) and (run["ended_on_error"] or abnormal):
+  if (TRANSIENT_5XX.search(error) or run.get("transient")) and (
+      run["ended_on_error"] or abnormal):
     return backoff
   # agy exited without a result (killed, crashed): its conversation is on disk
   if abnormal and not run["answered"]:
@@ -689,6 +853,9 @@ async def configure(
 ) -> None:
   """Writes `agy` settings, MCP server configs, and the custom agent definition.
 
+  For Claude Code it writes `mcp.json` and `system.md`, which hold the same
+  servers and instructions.
+
   Args:
     session: Active task session.
     relay: Local HTTP relay for the task container.
@@ -717,6 +884,12 @@ async def configure(
     await session.log(
         f"MCP server {server['name']}: {len(names)} tools ({mode})"
     )
+  claude = engine() == "claude"
+  names_for = claude_cli.server_names([bridge, *(s["name"] for s, _ in direct)])
+
+  def prefix(server: str) -> str:
+    return f"mcp__{names_for[server]}__" if claude else f"mcp_{server}_"
+
   bridge_tools = TASK_TOOLS + (INDIRECT_APP_TOOLS if indirect else ())
   bridge_env: dict[str, str] = {
       "TASK_RELAY_URL": relay.url,
@@ -749,12 +922,47 @@ async def configure(
     }
     apps.append(
         f"`{server['name']}` ({len(names)} tools, named"
-        f" mcp_{server['name']}_<tool>)"
+        f" {prefix(server['name'])}<tool>)"
     )
   indirect_apps = [
       f"`{s['name']}` (deferred, retry with app_tools)" if s["name"] in unavailable
       else f"`{s['name']}` ({len(names)} tools)" for s, names in indirect
   ]
+  note_parts = []
+  if apps:
+    note_parts.append(
+        f"The task also offers apps through these MCP servers: {', '.join(apps)}."
+    )
+  if indirect_apps:
+    note_parts.append(
+        "Additional MCP app server(s) are accessed indirectly to stay within"
+        f" the tool limit: {', '.join(indirect_apps)}. Use"
+        f" `{prefix(bridge)}app_tools` (with `server`, optional `filter`, or"
+        " `name` for full inputSchema) to inspect their tools, and"
+        f" `{prefix(bridge)}app_call` (with `server`, `tool`, `arguments`) to"
+        " call them."
+    )
+  if unavailable:
+    note_parts.append(
+        "Unavailable MCP app(s) (could not connect at startup):"
+        f" {', '.join(f'`{name}`' for name in unavailable)}."
+    )
+  note = "\n".join(note_parts)
+  left = session.time_left()
+  minutes = "unlimited" if left is None else int(left // 60)
+  (home / "workspace").mkdir(exist_ok=True)
+  agent = AGENT.format(
+      workdir=session.workdir, minutes=minutes, apps=note, bridge=names_for[bridge]
+      if claude else bridge, tool=prefix(bridge)
+  )
+  if claude:
+    (home / "mcp.json").write_text(
+        json.dumps(claude_cli.mcp_config(servers, names_for), indent=2),
+        encoding="utf-8")
+    # the instructions without the header that only agy reads
+    (home / "system.md").write_text(
+        agent.partition("# System Prompt\n")[2], encoding="utf-8")
+    return
   config = home / ".gemini" / "config"
   (config / "agents").mkdir(parents=True, exist_ok=True)
   (config / "mcp_config.json").write_text(
@@ -772,41 +980,14 @@ async def configure(
   (home / ".gemini" / "antigravity-cli" / "settings.json").write_text(
       json.dumps(settings)
   )
-  note_parts = []
-  if apps:
-    note_parts.append(
-        f"The task also offers apps through these MCP servers: {', '.join(apps)}."
-    )
-  if indirect_apps:
-    note_parts.append(
-        "Additional MCP app server(s) are accessed indirectly to stay within"
-        f" the tool limit: {', '.join(indirect_apps)}. Use"
-        f" `mcp_{bridge}_app_tools` (with `server`, optional `filter`, or"
-        " `name` for full inputSchema) to inspect their tools, and"
-        f" `mcp_{bridge}_app_call` (with `server`, `tool`, `arguments`) to"
-        " call them."
-    )
-  if unavailable:
-    note_parts.append(
-        "Unavailable MCP app(s) (could not connect at startup):"
-        f" {', '.join(f'`{name}`' for name in unavailable)}."
-    )
-  note = "\n".join(note_parts)
-  left = session.time_left()
-  minutes = "unlimited" if left is None else int(left // 60)
-  (config / "agents" / "task-agent.md").write_text(
-      AGENT.format(
-          workdir=session.workdir, minutes=minutes, apps=note, bridge=bridge
-      )
-  )
-  (home / "workspace").mkdir(exist_ok=True)
+  (config / "agents" / "task-agent.md").write_text(agent)
 
 
 @contextlib.asynccontextmanager
 async def work_home():
   """Yields the `HOME` for one task: a fresh folder, or a free signed-in one."""
   global _free_homes
-  if DEV_HOMES:
+  if DEV_HOMES and engine() == "agy":
     if _free_homes is None:
       _free_homes = asyncio.Queue()
       for path in DEV_HOMES:
@@ -825,6 +1006,30 @@ async def work_home():
     yield pathlib.Path(scratch)
 
 
+def launch(
+    home: pathlib.Path, prompt: str, conversation: str | None
+) -> tuple[list[str], bytes | None]:
+  """Returns the engine's command line and what goes to its standard input."""
+  if engine() == "claude":
+    servers = json.loads((home / "mcp.json").read_text(encoding="utf-8"))["mcpServers"]
+    return claude_cli.command(
+        str(home / "mcp.json"), (home / "system.md").read_text(encoding="utf-8"),
+        list(servers), conversation), prompt.encode()
+  prompt_args, stdin = prompt_input(prompt)
+  return [
+      AGY,
+      *prompt_args,
+      "--agent",
+      "task-agent",
+      "--model",
+      model_slug(),
+      "--output-format",
+      "stream-json",
+      "--dangerously-skip-permissions",
+      *(["--conversation", conversation] if conversation else []),
+  ], stdin
+
+
 async def solve(session: taskbridge.Session) -> str:
   """Runs `agy` on the task and returns the final message.
 
@@ -840,7 +1045,9 @@ async def solve(session: taskbridge.Session) -> str:
   Raises:
     RuntimeError: On unexpected exit without a result or permanent CLI errors.
   """
+  name = engine()
   count = 0
+  exhausted = ""
   tools = collections.Counter()
   used = 0
   checks = gate.Gate(session)
@@ -864,7 +1071,12 @@ async def solve(session: taskbridge.Session) -> str:
             another name starts a fresh one.
           budget_sec: agy is stopped once the turn has run this long.
         """
-        nonlocal count, used
+        nonlocal count, used, exhausted
+        if exhausted:
+          await session.log(f"{name}: turn not started, quota exhausted: {exhausted}")
+          if not session.final_message:
+            raise RuntimeError(f"{name} quota exhausted: {exhausted}")
+          return
         conversation = conversations.get(thread)
         first_prompt = prompt
         kept = session.final_message or ""
@@ -875,7 +1087,8 @@ async def solve(session: taskbridge.Session) -> str:
           # numbered across turns, so a later turn never overwrites a stream
           index = count
           count += 1
-          stream = Stream(session, thread, kept)
+          stream = (ClaudeStream if name == "claude" else Stream)(
+              session, thread, kept)
           pidfile = home / f"agy{index}.pid"
           env = relay.env({
               **os.environ,
@@ -883,23 +1096,16 @@ async def solve(session: taskbridge.Session) -> str:
               "AGY_PID": str(pidfile),
               "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
           })
-          prompt_args, stdin = prompt_input(prompt)
-          # the shell writes its pid and then becomes agy, so Watch can signal
-          # agy's process group
+          if name == "claude":
+            env = claude_cli.environment(env)
+          command, stdin = launch(home, prompt, conversation)
+          # the shell writes its pid and then becomes the CLI, so Watch can
+          # signal its process group
           argv = [
               "/bin/sh",
               "-c",
               'echo $$ > "$AGY_PID"; exec "$0" "$@"',
-              AGY,
-              *prompt_args,
-              "--agent",
-              "task-agent",
-              "--model",
-              model_slug(),
-              "--output-format",
-              "stream-json",
-              "--dangerously-skip-permissions",
-              *(["--conversation", conversation] if conversation else []),
+              *command,
           ]
           watch = Watch(stream, pidfile)
           watcher = asyncio.create_task(watch.run())
@@ -918,7 +1124,7 @@ async def solve(session: taskbridge.Session) -> str:
                 on_line=stream.feed,
                 sanitize=redact,
                 stop_before_sec=STOP_BEFORE_SEC,
-                log_prefix="agy: ",
+                log_prefix=f"{name}: ",
             )
           finally:
             watcher.cancel()
@@ -927,7 +1133,7 @@ async def solve(session: taskbridge.Session) -> str:
           expired = ends is not None and time.monotonic() >= ends
           run = stream.finish(done, expired or watch.stalled)
           tools.update(run["tools"])
-          await session.log(run_line(index, run) + f" exit={done.code}"
+          await session.log(run_line(index, run, name) + f" exit={done.code}"
                             + (f" stderr={run['stderr']}" if run["stderr"] else ""))
           if stream.tail:
             await asyncio.to_thread(keep_stream, b"".join(stream.tail), index, thread)
@@ -941,9 +1147,17 @@ async def solve(session: taskbridge.Session) -> str:
                                 usage.get("output_tokens", 0), cached)
           if run["status"] == "ERROR":
             run["error"] = run["error"] or run["stderr"] or f"exit={done.code}"
-            await session.log(f"agy error: {run['error'][:1000]}")
+            await session.log(f"{name} error: {run['error'][:1000]}")
+          if out_of_quota(run, name):
+            exhausted = str(run["error"] or run["stderr"])[:300]
+            await session.log(f"{name}: QUOTA EXHAUSTED, stopping without a retry:"
+                              f" {exhausted}")
+            conversations[thread] = run["conversation"] or conversation
+            if not session.final_message:
+              raise RuntimeError(f"{name} quota exhausted: {exhausted}")
+            return
           if run["status"] in ("ERROR", "ABNORMAL") and permanent_error(run):
-            raise RuntimeError(f"agy configuration error: {run['error']}")
+            raise RuntimeError(f"{name} configuration error: {run['error']}")
           conversation = run["conversation"] or conversation
           conversations[thread] = conversation
           wait = resume_wait(run, watch.stalled, n)
@@ -967,7 +1181,7 @@ async def solve(session: taskbridge.Session) -> str:
           ):
             if run["status"] == "ABNORMAL" or (
                 run["status"] == "ERROR" and not session.final_message):
-              raise RuntimeError(f"agy {run['status']}: {run['error']}")
+              raise RuntimeError(f"{name} {run['status']}: {run['error']}")
             break
           why = (
               f"was silent for {STALL_SEC // 60} minutes"
@@ -976,7 +1190,7 @@ async def solve(session: taskbridge.Session) -> str:
           )
           if fresh:
             await session.log(
-                f"agy {why}; the conversation itself is rejected, so this turn"
+                f"{name} {why}; the conversation itself is rejected, so this turn"
                 " starts over in a fresh one from the files on disk"
             )
             conversation = None
@@ -991,17 +1205,17 @@ async def solve(session: taskbridge.Session) -> str:
             )
             continue
           if restart:
-            await session.log(f"agy {why} before it started a conversation;"
+            await session.log(f"{name} {why} before it started a conversation;"
                               f" starting the turn again in {wait} s")
             await asyncio.sleep(wait)
             prompt = first_prompt
             continue
-          await session.log(f"agy {why}; resuming its conversation in {wait} s")
+          await session.log(f"{name} {why}; resuming its conversation in {wait} s")
           await asyncio.sleep(wait)
           prompt = RESUME
 
       await flow.Flow(session, checks, turn, lambda: used).run()
-  await session.log(f"agy: {count} run(s), tools {dict(tools)}")
+  await session.log(f"{name}: {count} run(s), tools {dict(tools)}")
   return session.final_message or NO_ANSWER
 
 
