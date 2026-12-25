@@ -29,7 +29,8 @@ With `PLE_ENGINE=claude` the same session runs on the Claude Code CLI instead
 (claude_cli.py, ENGINE_CLAUDE.md).
 
 `flow.Flow` runs the stages set by `PLE_FLOW`: the work, then the file check, and
-in some modes a review or a second conversation between them (see flow.py).
+in some modes a review, a gate on the agent's record or a second conversation
+between them (see flow.py).
 
 Based on the kit's agy-gemini sample and on ple-agy-harness by kuotunyu, both
 Apache-2.0; changes are listed in NOTICE.
@@ -55,6 +56,7 @@ import claude_cli
 import documents
 import flow
 import gate
+import register
 import sources
 import taskbridge
 import views
@@ -102,6 +104,7 @@ MAX_BACKOFF_SEC = 300
 # bytes; Linux refuses one argument over 128 KiB (MAX_ARG_STRLEN)
 MAX_ARGV_PROMPT = 100_000
 TASK_TOOLS = ("shell", "read_file", "write_file", "edit_file", "read_document", "view")
+CLAUSE_TOOLS = ("list_clauses",)  # added in the plain4 flow (register.py)
 INDIRECT_APP_TOOLS = ("app_tools", "app_call")
 DEFAULT_MAX_EAGER_TOOLS = 100
 # Models built into agy 1.5.21 for a Gemini API key (`agy models`); agy applies
@@ -890,6 +893,8 @@ async def configure(
   while bridge in {server["name"] for server in session.mcp_servers}:
     n += 1
     bridge = f"task{n}"
+  mode = flow.flow_mode()
+  task_tools = TASK_TOOLS + (CLAUSE_TOOLS if mode == "plain4" else ())
   discovered: list[tuple[dict[str, Any], list[str]]] = []
   unavailable = []
   for server, names in zip(session.mcp_servers, await discover(session)):
@@ -899,14 +904,14 @@ async def configure(
       discovered.append((server, names))
   direct, indirect = select_eager_servers(
       discovered, max_eager_tools(),
-      base_tools=len(TASK_TOOLS) + (len(INDIRECT_APP_TOOLS) if unavailable else 0),
+      base_tools=len(task_tools) + (len(INDIRECT_APP_TOOLS) if unavailable else 0),
       indirect_bridge_tools=0 if unavailable else len(INDIRECT_APP_TOOLS))
   indirect.extend((s, []) for s in session.mcp_servers if s["name"] in unavailable)
   indirect_names = {s["name"] for s, _ in indirect}
   for server, names in discovered:
-    mode = "indirect" if server["name"] in indirect_names else "direct"
+    way = "indirect" if server["name"] in indirect_names else "direct"
     await session.log(
-        f"MCP server {server['name']}: {len(names)} tools ({mode})"
+        f"MCP server {server['name']}: {len(names)} tools ({way})"
     )
   claude = engine() == "claude"
   names_for = claude_cli.server_names([bridge, *(s["name"] for s, _ in direct)])
@@ -914,11 +919,12 @@ async def configure(
   def prefix(server: str) -> str:
     return f"mcp__{names_for[server]}__" if claude else f"mcp_{server}_"
 
-  bridge_tools = TASK_TOOLS + (INDIRECT_APP_TOOLS if indirect else ())
+  bridge_tools = task_tools + (INDIRECT_APP_TOOLS if indirect else ())
   bridge_env: dict[str, str] = {
       "TASK_RELAY_URL": relay.url,
       "TASK_WORKDIR": session.workdir,
-      **({"TASK_PAGED": "1"} if flow.flow_mode() == "plain3" else {}),
+      **({"TASK_PAGED": "1"} if mode in ("plain3", "plain4") else {}),
+      **({"TASK_WHOLE": "1"} if mode == "plain4" else {}),
       **(
           {
               "TASK_INDIRECT_SERVERS": json.dumps(
@@ -954,6 +960,9 @@ async def configure(
       else f"`{s['name']}` ({len(names)} tools)" for s, names in indirect
   ]
   note_parts = []
+  if mode == "plain4":
+    note_parts.append(
+        f"`{prefix(bridge)}list_clauses` lists the clauses and labelled rows of a document.")
   if apps:
     note_parts.append(
         f"The task also offers apps through these MCP servers: {', '.join(apps)}."
@@ -1078,11 +1087,13 @@ async def solve(session: taskbridge.Session) -> str:
   checks = gate.Gate(session)
   compactions = turns = 0  # compactions of the main conversation (plain3)
   spent, costs = 0.0, {}  # dollars, in all and by conversation (plain3)
-  paged = flow.flow_mode() == "plain3"
+  paged = flow.flow_mode() in ("plain3", "plain4")
+  whole = flow.flow_mode() == "plain4"
   reads = sources.Reads(session, checks, flow.WORK_DIR) if paged else None
   office = apps.Apps(session) if paged else None
-  routes = {**documents.routes(checks, reads), **views.routes(checks, reads),
-            **(reads.routes() if reads else {})}
+  routes = {**documents.routes(checks, reads, whole), **views.routes(checks, reads),
+            **(reads.routes() if reads else {}),
+            **(register.routes(checks, reads) if whole else {})}
   async with work_home() as home:
     async with gate.GateRelay(session, checks, routes) as relay:
       relay.paged = paged

@@ -3,7 +3,7 @@
 The agent leaves its reasoning in small files under the work folder; the
 functions here read those files and the saved deliverables and return what is
 wrong in plain words. No task is named here, and nothing reads a grader or a
-reference answer.
+reference answer. `PLAIN4_RULES` and `gate_prompt` belong to the plain4 flow.
 """
 
 from __future__ import annotations
@@ -368,6 +368,108 @@ PLAIN3_RULES = """\
   yourself working from such a summary, first reread the whole of {record} and the task,
   which is saved in {brief}, before you go on."""
 
+# The rules of the plain4 flow, added to COMMON: those of plain2 and plain3 without what
+# served the finish review, and with the doubt gate and the register in their place.
+PLAIN4_RULES = """\
+Requirements and design
+- Satisfy every hard constraint on every item before you optimise anything.
+- Apply each rule to the objects its text names. Before you apply a rule to a class of
+  items, copy into the record the words of the source that define what it covers. Then apply
+  it to every such item, not only where you first noticed it.
+- A tolerance or limit in the brief is for checking, never an allowance to design into.
+  Parts that join meet exactly, with no overlap and no gap.
+- Keep the final design slightly inside every hard limit, by about 1-2%. Where the brief
+  sets a margin, use that one. Where it scores the design on least cost or a minimum, stay
+  inside by at least the rounding of the reported value, and add no more.
+- When the least-cost or best design is asked for, search every variable you are free to
+  choose until a finer step gains nothing.
+- After the last change, whatever it was, test the final exported design against every
+  limit again.
+- Justify every component, clause and recommendation you add from a source. Remove what has
+  none.
+- In headline numbers make only the changes the brief calls for. Give refinements of your
+  own separately, with their effect.
+- Report values unrounded, to the precision of the source or the computation, with units.
+
+Doubts
+- Settle each doubt before you finish: read the original source and quote it, or compute
+  the answer. Writing a doubt down in the deliverable does not settle it. Take first those
+  that touch a hard requirement or the final decision.
+- When a source contradicts an assumption or an input you started from, void everything
+  computed from it: list it, and redo every number, item and sentence from the right value.
+  Never carry the old value forward "provisionally".
+- A doubt may stay open only when the fact that decides it is in none of the sources. Then
+  the deliverable says what is missing and what it would change, and gives the result both
+  ways where the task needs a result.
+
+Verdicts and reports
+- Give every item of a required list of checks or items a result, with its basis. A clear
+  pass or a clear breach is stated as such. Write "inconclusive" or "cannot determine" only
+  when a deciding fact is absent from every source, and name that fact.
+- Give an approval, release or other go-ahead only when the records show that each stated
+  condition is met. Otherwise withhold it and say what is missing. This is about go-aheads
+  only: always complete the designs and calculations you were asked for.
+- Report plainly every conflict between records and every permission, approval or record the
+  work needs that is not on file, even when it does not change the result, and say what a
+  reported figure leaves out. Put this in the deliverable where its format has room for
+  text, never by adding fields to a fixed format.
+- With every obstacle you report, give the route through it that the governing procedure
+  provides: who acts, and by which instrument. Do not answer it with a redesign that nobody
+  asked for.
+- A memo opens with the verdict. Then give each condition as met, not met or not on file,
+  with the rule behind the conclusion.
+- Answer each thing asked with a specific value, name or verdict, not with a summary.
+- When you start from a template or an earlier document, decide on every paragraph: keep it
+  because it applies, replace it, or delete it. Leave no placeholder or guidance text.
+
+Sources
+- When a tool result ends with a line that says it was SHORTENED, fetch the rest with the
+  call it gives before you rely on that source.
+- The last line of a document read counts what the text leaves out: comments, tracked
+  changes, hidden rows and the like. Fetch it for every document you rely on, with
+  read_document and `include`. For a document that governs the work, read it with
+  include="all" from the start. A comment or a tracked change can alter what the text says.
+- Never convert or reformat a source document in a way that drops its notes, comments or
+  footnotes. Read the original.
+- For each document that governs the work, call list_clauses. A document governs when the
+  brief names it, or when it is the standard, procedure, checklist or schedule that the
+  deliverable must satisfy. Give every listed unit a requirement row in the record.
+
+Check script
+- Save every hard requirement as one check script, {contract}
+  Write it before you optimise and complete it as you find requirements. The harness runs it
+  itself when you stop. While it reports a failure the job is not finished: change the
+  deliverable, not the check.
+
+Record
+- Keep one record file from the start: {record}, a CSV with the columns kind, text, source,
+  applies_to, basis, status, touches, settled_by, redone, missing, stated_in. Write it with a
+  script, so that commas and quotes stay intact, and add each row as soon as it arises. The
+  harness reads it when you stop and sends you back for the rows that are not settled.
+  - requirement: text is the clause wording copied exactly; source is the document's file
+    name and the id exactly as list_clauses gives it; applies_to the items it covers, or ALL;
+    status is applies or does not apply; basis is the result where it applies, and the reason
+    where it does not. One id for each row. A section that does not apply as a whole needs
+    one row only, with the section's id. Other units that do not apply, for one and the same
+    reason, may share a row, with every id written out, never as a range. Rows of a register you deliver
+    hold one value in each numeric cell, and list the inputs used as well as the results.
+  - decision: text is what you chose, basis the alternative you rejected and why.
+  - number: text is the quantity and its value, basis either "required by the brief" or
+    "my own choice". A margin, tolerance or limit you set yourself is your own choice.
+  - doubt: text is the question; touches is hard requirement, final decision or neither;
+    status is open or settled; settled_by is the source file and the words quoted from it, or
+    the computation; redone is what was recomputed or rewritten because of it. For a doubt
+    that no source can settle, status stays open, missing names the absent fact, and
+    stated_in the deliverable and the place in it that gives the result both ways.
+  - assumption: text is what you took as given; status is holds or contradicted, with
+    touches, settled_by and redone as for a doubt.
+- Reread the whole record file, the rows for ALL items included, before each major section
+  of the work.
+- A long conversation may be compacted: earlier messages are replaced by a summary, which
+  can drop a rule, change its wording or turn a doubt into a decision. Whenever you find
+  yourself working from such a summary, first reread the whole of {record} and the task,
+  which is saved in {brief}, before you go on."""
+
 CALCULATION = """\
 Work in this order and keep the record files in {work}/ as you go.
 
@@ -626,8 +728,12 @@ def _bullets(lines: list[str], most: int) -> str:
 
 def check_findings(contract: str, script: str, *, why: str = "", total: int = 0,
                    failed: int = 0, lines: list[str] = (), removed: list[str] = (),
-                   scan: list[str] = (), undone: str = "", most: int = 30) -> str:
-  """What the harness found when it ran the check script; "" when there is nothing."""
+                   scan: list[str] = (), undone: str = "", most: int = 30,
+                   epsilon: bool = False) -> str:
+  """What the harness found when it ran the check script; "" when there is nothing.
+
+  `epsilon` says that a floating-point epsilon may stay in the script (plain4).
+  """
   parts = []
   if undone:
     parts.append(undone)
@@ -653,8 +759,112 @@ def check_findings(contract: str, script: str, *, why: str = "", total: int = 0,
         "These lines of your check script may let a failure pass:\n"
         f"{_bullets(list(scan), most)}\nFor each one, quote in a comment beside it the"
         " sentence of the brief that allows it. Where there is none, remove the exemption"
-        " and run the script again. A line that lets nothing pass can stay.")
+        " and run the script again. A line that lets nothing pass can stay."
+        + (" So can a floating-point epsilon of at most 1e-6, relative." if epsilon else ""))
   return "\n\n".join(parts)
+
+
+# The lists of one gate turn, at most this long each.
+MAX_GATE_ROWS, MAX_GATE_IDS = 40, 40
+
+
+def register_findings(missing: dict[str, list[dict]], cut: dict[str, str],
+                      most: int = MAX_GATE_IDS) -> str:
+  """What the plain4 gate says about listed units without a row in the record."""
+  parts = []
+  total = sum(map(len, missing.values()))
+  if total:
+    lines, left = [], most
+    for path, units in missing.items():
+      if left <= 0:
+        break
+      lines += [f"- {path}: {u['id']}" + (f" ({u['text'][:60]})" if u.get("text") else "")
+                for u in units[:left]]
+      left -= len(units[:left])
+    if total > most:
+      lines.append(f"- and {total - most} more; compare the output of list_clauses with the"
+                   " record by script")
+    parts.append(
+        f"list_clauses gave {total} unit(s) that no requirement row of your record names:\n"
+        + "\n".join(lines) + "\nAdd a row for each, with the file name and the id in"
+        " `source`: whether it applies, and if not why; where it applies, the items it covers"
+        " and the result. Then correct the deliverable where a row shows that something was"
+        " missed.")
+  if cut:
+    parts.append("list_clauses was not read to its end for: " + "; ".join(
+        f"{path} ({what})" for path, what in list(cut.items())[:10])
+                 + ". Fetch the rest, and give those units their rows as well.")
+  return "\n\n".join(parts)
+
+
+def unread_findings(unread: dict | None, most: int) -> str:
+  """What the plain4 gate says about source files that were not shown in full."""
+  gaps = (unread or {}).get("gaps") or []
+  if not gaps:
+    return ""
+  return ("These source files, or parts of them, were never shown to you:\n"
+          + _bullets([f"{path}: {what}" for path, what in gaps], most)
+          + "\nRead those that could govern or change this job, judged from the brief and the"
+          " file's name, and carry what they change into the work. Leave the others.")
+
+
+NEVER_LISTED = (
+    "You never called list_clauses. Call it now for each document that governs this work:"
+    " those the brief names, and the standard, procedure, checklist or schedule that the"
+    " deliverable must satisfy. Give every listed unit a requirement row in your record, and"
+    " correct the deliverable where a row shows that something was missed. If no source"
+    " document governs the work, add one decision row that says so.")
+
+
+def gate_prompt(doubts: list[str], register: str, others: list[str], work: str, brief: str,
+                record: str, script: str, minutes: int | None) -> str:
+  """Sends the agent back for what its record leaves unsettled (plain4).
+
+  Args:
+    doubts: The rows of the record that block the finish, one line each.
+    register: What is missing from the requirement rows, or "".
+    others: Further findings: the check script, the text checks, unread sources.
+    work: The folder for working files.
+    brief: The saved text of the task.
+    record: The record file.
+    script: The check script.
+    minutes: Time for the turn.
+  """
+  clock = f" You have about {minutes} minutes for this." if minutes else ""
+  parts = []
+  if doubts:
+    parts.append(f"""\
+These points of {record} are not settled:
+{_bullets(doubts, MAX_GATE_ROWS)}
+For each one, in this order:
+1. Settle it. Open the original source, quote in `settled_by` the file and the words that
+   decide it, or compute the answer and give the computation. An assumption, a cautious
+   reading or a remark in the deliverable settles nothing.
+2. Redo every number, item and sentence that depends on it, in every file, and say in
+   `redone` what you redid. A value that rested on a wrong assumption is void.
+3. Leave a doubt open only when the fact that decides it is in none of the sources. Then the
+   deliverable must say what is missing and what it would change, and give the result both
+   ways if the task needs a result. Name the fact in `missing` and the place in `stated_in`.
+Do not reverse a sound result merely because it was doubted, and do not add caveats to a
+point that is settled.""")
+  if register:
+    parts.append(register)
+  parts += [x for x in others if x]
+  findings = "\n\n".join(parts)
+  return f"""\
+The job is not closed yet. The harness read your record and the saved files and found the
+points below.{clock} The task is saved in {brief}; read again the parts that concern them.
+
+{findings}
+
+Then bring the files, the record and the check script into line with each other, and run
+{script} yourself on the final saved files, all checks. The harness reads the record and runs
+the script again when you stop, and puts the earlier files back if more checks fail than
+before.
+
+{PROTECT.format(work=work)}
+
+{FINAL}"""
 
 
 def lint_findings(lines: list[str]) -> str:

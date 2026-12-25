@@ -1,4 +1,5 @@
-"""Small text checks on the saved deliverables, passed to the plain3 review.
+"""Small text checks on the saved deliverables, passed to the plain3 review
+and the plain4 gate.
 
 Each one looks for a defect that shows in the text alone. A hit is only a
 possible defect: the agent verifies it before it changes anything.

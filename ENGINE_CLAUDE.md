@@ -9,15 +9,16 @@ engine and `submission.yaml` is not touched.
 | Variable | Default | Meaning |
 |---|---|---|
 | `PLE_ENGINE` | `agy` | `agy` or `claude`; any other value is refused |
-| `PLE_FLOW` | `v2` | `v2` (all stages), `plain` (one work turn, then the file check with at most 2 returns), `plain2` (`plain` with extra working rules and one finish review before the file check) or `plain3` (`plain2` with the additions below); both engines |
-| `PLE_REVIEW` | on | `0` leaves the finish review out of `plain2` and `plain3` |
+| `PLE_FLOW` | `v2` | `v2` (all stages), `plain` (one work turn, then the file check with at most 2 returns), `plain2` (`plain` with extra working rules and one finish review before the file check), `plain3` (`plain2` with the additions below) or `plain4` (`plain3`'s tools and check script with a gate on the agent's record in place of the review, see below); both engines |
+| `PLE_REVIEW` | on | `0` leaves the finish review out of `plain2` and `plain3`. `plain4` has none unless this is `1` |
+| `PLE_MAX_GATE_TURNS` | `2` | `plain4`: most turns sent because the record leaves something unsettled. The second starts only within the budget |
 | `PLE_REVIEWER` | off | `plain3`: `1` adds a reviewer in a new conversation after the repairs |
 | `PLE_REVIEW2` | off | `plain3`: `1` adds a second finish review when checks still fail after the first |
-| `PLE_MAX_REPAIRS` | `3` | `plain3`: most turns sent because the agent's check script fails |
-| `PLE_MAX_FILE_RETURNS` | `2` | `plain3`: most turns sent because a deliverable is missing or broken |
-| `PLE_MAX_COMPACT_TURNS` | `2` | `plain3`: most reread turns after compactions |
-| `PLE_MAX_UNREAD` | `12` | `plain3`: most unread source files listed in the review |
-| `PLE_TASK_BUDGET_USD` | `12` | `plain3`: soft limit on the task's cost as the CLI reports it. Above it these no longer start: second review, repairs after the first, the reviewer and its findings turn, reread turns after the first. A task can still end above it |
+| `PLE_MAX_REPAIRS` | `3`, in `plain4` `1` | `plain3`, `plain4`: most turns sent because the agent's check script fails |
+| `PLE_MAX_FILE_RETURNS` | `2` | `plain3`, `plain4`: most turns sent because a deliverable is missing or broken |
+| `PLE_MAX_COMPACT_TURNS` | `2` | `plain3`, `plain4`: most reread turns after compactions |
+| `PLE_MAX_UNREAD` | `12` | `plain3`, `plain4`: most unread source files listed in the review or the gate |
+| `PLE_TASK_BUDGET_USD` | `12` | `plain3`, `plain4`: soft limit on the task's cost as the CLI reports it. Above it these no longer start: second review, repairs after the first, the reviewer and its findings turn, reread turns after the first. A task can still end above it |
 | `PLE_LOG_READ_CHARS` | `20000` | characters of each file or document read that reach the log. The evaluator's own record stops at 20,000; above that the rest goes out as `read <path>: characters a-b` log lines. The run log is bounded, so a very high value can push other lines out |
 | `CLAUDE_BIN` | `/opt/harness/bin/claude` | the CLI |
 | `CLAUDE_MODEL` | `claude-opus-5-5` | `--model` |
@@ -69,6 +70,28 @@ engine and `submission.yaml` is not touched.
 - Not yet seen in a real run: the event on standard output. Its field names
   (`compact_metadata.pre_tokens`, `post_tokens`) come from the CLI's program text; session
   files on disk have `compactMetadata.preTokens`, and both are read.
+
+## `PLE_FLOW=plain4`
+
+As `plain3`, with these differences:
+
+- No finish review. After the work, and after a reread turn, `doubts.py` reads the doubt and
+  assumption rows of `/tmp/ple/record.csv` (extra columns `touches`, `settled_by`, `redone`,
+  `missing`, `stated_in`). A row blocks the finish when a doubt is open, when one that matters
+  is settled by nothing or by an assumption without a source, or when a contradicted assumption
+  has an empty `redone`. An open doubt passes when `missing` and `stated_in` are filled in.
+- `list_clauses` (`register.py`) lists a document's numbered clauses, headings, list items and
+  labelled rows. A listed id that no requirement row names blocks the finish. When the tool was
+  never called although there are source documents, the agent is told once.
+- The gate turn quotes these points, at most 40 of each kind. The first one also carries the
+  findings of the check script and of `lint.py` and the unread sources, which do not cause a
+  gate turn on their own. When its changes are undone, the record is put back with the files.
+  Log: `gate:`.
+- Reads end with a count of what the text leaves out (`dropped.py`), and `include` shows it in
+  place. A file counts as shown only when that was fetched too. The switch for the tools is
+  `TASK_WHOLE=1`, beside `TASK_PAGED=1`.
+- A floating-point epsilon of at most 1e-6 in the check script is not quoted as an exemption.
+- Most turns with the defaults: 1 work, 2 reread, 2 gate, 1 repair, 2 file returns.
 
 ## Command
 

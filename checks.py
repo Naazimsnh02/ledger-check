@@ -1,4 +1,4 @@
-"""The mandatory-check script of the plain3 flow: its contract, its result, its scan.
+"""The mandatory-check script of the plain3 and plain4 flows: its contract, its result, its scan.
 
 The agent writes one script that tests the saved deliverables against every hard
 requirement of the brief. The harness runs that script itself, so a failure the
@@ -35,6 +35,13 @@ CONTRACT = """\
     does not open is a failure, not a crash;
   - it has no exemption, tolerance or skip that the brief does not state. Where the brief
     states one, quote its sentence in a comment on that line."""
+
+# plain4: an exact comparison of computed figures needs a floating-point epsilon.
+MAX_EPSILON = 1e-6
+CONTRACT4 = CONTRACT[: CONTRACT.index("  - it has no exemption")] + """\
+  - it has no exemption or skip that the brief does not state, and it applies a tolerance
+    the brief gives only as the brief words it. Quote the sentence in a comment on that
+    line. A floating-point epsilon of at most 1e-6, relative, is no exemption."""
 
 _COUNT = re.compile(r"^CHECKS:\s*(\d+)\s+run,\s*(\d+)\s+failed\s*\.?\s*$", re.M | re.I)
 _FAIL = re.compile(r"^FAIL\b.*$", re.M)
@@ -112,14 +119,49 @@ async def run(session: Any, gate: Any, script: bytes, path: str, out: str,
   return parse(script, int(match[1]), data.decode("utf-8", "replace"))
 
 
-def scan(script: bytes) -> list[str]:
-  """Lines of the script that may let a failure pass, as `line N (kind): text`."""
+_FIGURE = r"(?<![\w.])(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?(?![\w.])"
+_SET = re.compile(rf"\b(\w+)\s*(?::\s*float\s*)?=\s*({_FIGURE})")
+_CLOSE = r"\b(?:\w+\.)*(?:isclose|allclose|approx)\b"
+
+
+def _epsilons(text: str) -> set[str]:
+  """Names that the script sets only to a floating-point epsilon."""
+  values: dict[str, list[float]] = {}
+  for name, figure in _SET.findall(text):
+    values.setdefault(name, []).append(float(figure))
+  return {n for n, held in values.items() if all(0 <= v <= MAX_EPSILON for v in held)}
+
+
+def _exact(code: str, names: set[str]) -> str:
+  """A line of code without what only allows for floating-point error."""
+  code = re.sub(_FIGURE, lambda m: "EXACT" if 0 < float(m[0]) <= MAX_EPSILON else m[0], code)
+  code = re.sub(r"\b\w+\s*(?::\s*float\s*)?=\s*EXACT\b", "EXACT", code)
+  if names:
+    code = re.sub(r"\b(?:" + "|".join(map(re.escape, sorted(names))) + r")\b", "EXACT", code)
+  code = re.sub(r"\b\w+\s*=\s*EXACT\b", "EXACT", code)
+  if re.search(_CLOSE, code) and not re.search(r"\b\w*tol\w*\s*=", code):
+    loose = re.search(r"\b(?:np|numpy)\.", code) or "allclose" in code  # 1e-5 by default
+    if code.count("EXACT") >= (2 if loose else 0):
+      code = re.sub(_CLOSE, "EXACT", code)
+  return re.sub(r"\babs(\s*\(.+\)\s*[<>]=?\s*EXACT)", r"EXACT\1", code)
+
+
+def scan(script: bytes, epsilon: bool = False) -> list[str]:
+  """Lines of the script that may let a failure pass, as `line N (kind): text`.
+
+  Args:
+    script: The check script.
+    epsilon: Whether a floating-point epsilon, at most `MAX_EPSILON`, is let be (plain4).
+  """
   lines, found = script.decode("utf-8", "replace").splitlines(), {}
+  tiny = _epsilons(script.decode("utf-8", "replace")) if epsilon else set()
   for n, line in enumerate(lines, 1):
     # a comment may name a tolerance; the code on the line is what counts
     code = re.sub(r"(^|\s)#.*$", "", line)
     # so may the wording a check prints
     code = re.sub(r"(\"[^\"]*\"|'[^']*')", lambda m: m[0] if len(m[0]) < 25 else "''", code)
+    if epsilon:
+      code = _exact(code, tiny)
     kind = next((k for k, pattern in SCAN if pattern.search(code)), None)
     if kind:
       found[n] = kind

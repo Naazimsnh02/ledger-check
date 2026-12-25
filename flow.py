@@ -33,7 +33,14 @@ changed something, sends the agent back while it fails (`PLE_MAX_REPAIRS`), and 
 turn after which more checks fail. Above `PLE_TASK_BUDGET_USD` no optional turn starts.
 The first prompt lists the installed tools and what the
 task's apps hold (apps.py); the review gets the findings of lint.py.
-`PLE_REVIEW2=1` adds a second review when checks still fail after the first.
+`PLE_FLOW=plain4` keeps the tools, the record and the check script of plain3 and replaces
+the finish review with a gate that code decides. The rules are `stages.PLAIN4_RULES`. After
+the work the harness reads the record's doubts (doubts.py) and compares its requirement
+rows with the ids that the `list_clauses` tool returned (register.py). While a doubt is not
+settled from a source, or a listed clause has no row, the agent is sent back, at most
+`PLE_MAX_GATE_TURNS` times; the second time only within the budget. Reads also count what
+a document's plain text leaves out (dropped.py). `PLE_REVIEW=1` puts the review back.
+In plain3 `PLE_REVIEW2=1` adds a second review when checks still fail after the first.
 `PLE_REVIEWER=1` adds a reviewer in a new conversation, whose findings go to the agent.
 
 Everything here is general: no task is named, and no grader or reference
@@ -60,8 +67,10 @@ from typing import Any, Awaitable, Callable
 import apps
 import checks
 import clauses
+import doubts
 import installed
 import lint
+import register
 import sources
 import stages
 
@@ -271,6 +280,8 @@ WORK_SHARE, CHALLENGE_SHARE, CLOSE_SHARE = 0.6, 0.5, 0.6
 PLAIN_SHARE = 0.9
 # In plain2 the review follows the work as well.
 PLAIN2_SHARE = 0.8
+# In plain4 the gate follows, which is shorter than a review.
+PLAIN4_SHARE = 0.85
 # A review needs one turn's time and must leave another for a file return.
 MIN_REVIEW_SEC = 2 * MIN_TURN_SEC
 # plain3: the agent's record, the task's text, and at most this many turns that
@@ -282,6 +293,8 @@ MAX_COMPACT_TURNS, COMPACT_SHARE = 2, 0.5
 CHECK_FILE = WORK_DIR + "/checks.py"
 OLD_CHECK_FILE, CHECK_OUT = WORK_DIR + "/checks_previous.py", WORK_DIR + "/checks.out"
 MAX_REPAIRS = 3
+# plain4: repairs, and turns sent because the record leaves something unsettled.
+MAX_REPAIRS4, MAX_GATE_TURNS = 1, 2
 # plain3: above this cost, in dollars, no further optional turn starts.
 TASK_BUDGET_USD = 12.0
 # plain3 with PLE_REVIEWER=1: where the reviewer may write, its report as sent to the
@@ -307,13 +320,14 @@ RECORD = ("checks.csv", "search.csv", "decisions.csv", "compare.csv")
 
 def flow_mode() -> str:
   mode = os.environ.get("PLE_FLOW") or "v2"
-  if mode not in ("v2", "plain", "plain2", "plain3"):
-    raise ValueError(f"PLE_FLOW must be v2, plain, plain2 or plain3, not {mode!r}")
+  if mode not in ("v2", "plain", "plain2", "plain3", "plain4"):
+    raise ValueError(
+        f"PLE_FLOW must be v2, plain, plain2, plain3 or plain4, not {mode!r}")
   return mode
 
 
 def limit(name: str, default: int) -> int:
-  """A maximum number of turns, from the environment (plain3)."""
+  """A maximum number of turns, from the environment (plain3, plain4)."""
   raw = (os.environ.get(name) or "").strip()
   if raw and not raw.isdigit():
     raise ValueError(f"{name} must be a whole number, not {raw!r}")
@@ -330,7 +344,8 @@ def task_budget() -> float:
 
 def contract(workdir: str = "") -> str:
   """What the check script must do, for the prompts."""
-  return checks.CONTRACT.format(script=CHECK_FILE, home=workdir or "the task's folder")
+  text = checks.CONTRACT4 if flow_mode() == "plain4" else checks.CONTRACT
+  return text.format(script=CHECK_FILE, home=workdir or "the task's folder")
 
 
 def draft_prompt(instruction: str, workdir: str = "", found: str = "") -> str:
@@ -347,6 +362,9 @@ def draft_prompt(instruction: str, workdir: str = "", found: str = "") -> str:
     rules += "\n" + stages.PLAIN2_RULES
   if mode == "plain3":
     rules += "\n" + stages.PLAIN3_BASE + "\n" + stages.PLAIN3_RULES.format(
+        record=RECORD_FILE, brief=BRIEF_FILE, contract=contract(workdir))
+  if mode == "plain4":
+    rules += "\n\n" + stages.PLAIN4_RULES.format(
         record=RECORD_FILE, brief=BRIEF_FILE, contract=contract(workdir))
   return f"{instruction}\n\n---\nThroughout:\n{rules}" + (f"\n\n{found}" if found else "")
 
@@ -386,17 +404,20 @@ class Flow:
     self.exhausted = exhausted
     mode = flow_mode()
     self.plain = mode != "v2"
-    self.reviewed = (mode in ("plain2", "plain3")
-                     and os.environ.get("PLE_REVIEW") != "0")
+    self.gated = mode == "plain4"
+    self.reviewed = (os.environ.get("PLE_REVIEW") == "1" if self.gated else
+                     mode in ("plain2", "plain3") and os.environ.get("PLE_REVIEW") != "0")
     # plain3: what the agent was shown, and how often the engine compacted its
     # conversation so far.
-    self.recorded = mode == "plain3"
+    self.recorded = mode in ("plain3", "plain4")
     self.reads = (reads or sources.Reads(session, gate, WORK_DIR)) if self.recorded else None
     self.compactions = compactions
     self.compactions_met = self.compact_turns = 0
     self.max_returns, self.max_compact = MAX_FILE_RETURNS, MAX_COMPACT_TURNS
     if self.recorded:
-      self.max_repairs = limit("PLE_MAX_REPAIRS", MAX_REPAIRS)
+      self.max_repairs = limit("PLE_MAX_REPAIRS", MAX_REPAIRS4 if self.gated else MAX_REPAIRS)
+      self.max_gates, self.gates = limit("PLE_MAX_GATE_TURNS", MAX_GATE_TURNS), 0
+      self.gate_asked = False  # what is asked only once in a task was asked
       self.max_returns = limit("PLE_MAX_FILE_RETURNS", MAX_FILE_RETURNS)
       self.max_compact = limit("PLE_MAX_COMPACT_TURNS", MAX_COMPACT_TURNS)
       self.office = office or apps.Apps(session)
@@ -452,18 +473,21 @@ class Flow:
         await self.guarded("sources", self.prepare())
         found = await self.look_around()
       await self.turn(draft_prompt(session.instruction, session.workdir or "", found),
-                      budget_sec=self.share(PLAIN2_SHARE if self.reviewed else PLAIN_SHARE))
+                      budget_sec=self.share(PLAIN2_SHARE if self.reviewed else
+                                            PLAIN4_SHARE if self.gated else PLAIN_SHARE))
       if self.recorded:
         await self.guarded("record", self.record("after the work"))
         await self.guarded("checks", self.first_check())
         # with little time left the review, which checks the record too, goes first
-        need = 2 * MIN_REVIEW_SEC if self.reviewed else MIN_REVIEW_SEC
+        need = 2 * MIN_REVIEW_SEC if self.reviewed or self.gated else MIN_REVIEW_SEC
         await self.guarded("compaction", self.after_compaction(need))
       if self.reviewed:
         await self.guarded("review", self.review())
         if (self.recorded and os.environ.get("PLE_REVIEW2") == "1" and self.checked.failed
             and not await self.over_budget("the second review")):
           await self.guarded("review", self.review())
+      if self.gated:
+        await self.guarded("gate", self.gate_rounds())
       if self.recorded:
         await self.guarded("checks", self.repair_rounds())
       await self.work_rounds()
@@ -775,6 +799,81 @@ class Flow:
                            f" ${self.budget:.2f}; {what} is left out")
     return "the task's soft budget is spent"
 
+  # The gate on the record (plain4).
+
+  def listed(self) -> tuple[dict[str, Any], dict[str, str]]:
+    """The units `list_clauses` returned, by document, and which lists were cut."""
+    shown, cut = {}, {}
+    for path, entry in self.reads.files.items():
+      held = entry.get("clauses")
+      if not held or path in self.deliverables or path.startswith(WORK_DIR + "/"):
+        continue
+      units = held["units"]
+      shown[path] = {"units": [u for a, b in held["seen"] for u in units[a - 1 : b]]}
+      gaps = sources.gaps(held["seen"], len(units))
+      if gaps:
+        cut[path] = f"units {sources.spans(gaps)} of {len(units)} not shown"
+    return shown, cut
+
+  async def gate_points(self) -> tuple[list[str], str]:
+    """What blocks the finish: rows of the record, and the text on its register."""
+    log, ask = self.session.log, not self.gate_asked
+    data, _ = await self.gate.fetch(RECORD_FILE)
+    rows = [f.line() for f in doubts.failures(data, ask)]
+    shown, cut = self.listed()
+    missing = register.missing(shown, doubts.rows_of(data))
+    text = stages.register_findings(missing, cut)
+    readable = any(posixpath.splitext(p.lower())[1] in register.READ
+                   for p in self.reads.sources or {})
+    never = not shown and readable
+    if never and ask:
+      text = stages.NEVER_LISTED
+    await log(f"gate: {len(rows)} doubt row(s) not settled, "
+              + (f"{sum(map(len, missing.values()))} listed unit(s) without a row"
+                 f" in {len(shown)} document(s)" if shown else "list_clauses was never called")
+              + (f", {len(cut)} list(s) not read to the end" if cut else ""))
+    for line in rows[:10]:
+      await log(f"gate: {line}"[:300])
+    for path, units in missing.items():
+      await log(f"gate: {path}: no row for {', '.join(u['id'] for u in units[:12])}"
+                f"{' ...' if len(units) > 12 else ''}"[:300])
+    return rows, text
+
+  async def gate_rounds(self) -> None:
+    """Sends the agent back while its record leaves something unsettled."""
+    log = self.session.log
+    while True:
+      rows, listing = await self.gate_points()
+      if not rows and not listing:
+        await log("gate: passed")
+        return
+      why = (f"{self.gates} gate turn(s) were already sent" if self.gates >= self.max_gates
+             else "the quota is used up" if self.exhausted() else self.may_start(MIN_TURN_SEC))
+      if not why and self.gates:
+        why = await self.over_budget("a further gate turn")
+      if why:
+        await log(f"gate: points left, not sent back, {why}")
+        return
+      others = []
+      if not self.gates:
+        others.append(stages.lint_findings(await self.guarded("lint", self.lint()) or []))
+        unread = await self.guarded("sources", self.reads.unread())
+        others.append(stages.unread_findings(unread, self.max_unread))
+      self.gates, self.gate_asked = self.gates + 1, True
+      self.script_turn = self.script_turn or not self.checked.usable
+      record, _ = await self.gate.fetch(RECORD_FILE)
+      budget = self.share(CLOSE_SHARE)
+      await log(f"gate: sending turn {self.gates} of at most {self.max_gates}")
+      await self.revise("gate", self.turn(stages.gate_prompt(
+          rows, listing, [self.check_findings(), *others], WORK_DIR, BRIEF_FILE, RECORD_FILE,
+          CHECK_FILE, budget and int(budget // 60)), budget_sec=budget))
+      if self.undone and record:
+        # the files are the earlier ones again, so what was settled in them is not
+        await self.session.write_file(RECORD_FILE, record)
+        await log("gate: the files were put back, and the record with them")
+      await self.guarded("compaction", self.after_compaction())
+      await self.record("after the gate")
+
   # The check script (plain3).
 
   async def log_checks(self, when: str, more: str = "") -> None:
@@ -812,7 +911,7 @@ class Flow:
     """Lines of the script that may be exemptions; quoted back once in a task."""
     if self.scanned or not self.checked.usable:
       return []
-    return checks.scan(self.checked.script)[: checks.MAX_SCAN]
+    return checks.scan(self.checked.script, epsilon=self.gated)[: checks.MAX_SCAN]
 
   def check_findings(self) -> str:
     """What the next prompt says about the check script; counts it as said."""
@@ -821,7 +920,7 @@ class Flow:
     text = stages.check_findings(
         contract(self.session.workdir or ""), CHECK_FILE, why=run.why, total=run.total,
         failed=run.failed, lines=run.lines, removed=self.gone, scan=scan,
-        undone=self.undone, most=checks.MAX_LINES)
+        undone=self.undone, most=checks.MAX_LINES, epsilon=self.gated)
     # `held` keeps their number until the next turn is judged
     self.gone, self.undone = [], ""
     return text

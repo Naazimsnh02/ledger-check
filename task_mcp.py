@@ -16,7 +16,8 @@
 
 `agy` runs in the serve container and uses these MCP tools (`shell`,
 `read_file`, `write_file`, `edit_file`) to interact with the task container over
-`TASK_RELAY_URL`.
+`TASK_RELAY_URL`. `read_document` and `view` go to the harness, and in the plain4
+flow `list_clauses` does too.
 """
 
 from __future__ import annotations
@@ -48,6 +49,9 @@ MAX_TEXT = int(os.environ.get("TASK_MAX_TEXT") or 40_000)
 # Set by serve.py in the plain3 flow: a shortened result ends with a marker that
 # gives the call for the next part, and what was shown is reported to the relay.
 PAGED = os.environ.get("TASK_PAGED") == "1"
+# Set beside it in the plain4 flow: read results say what a document's text leaves
+# out (dropped.py), and `list_clauses` lists its clauses and rows (register.py).
+WHOLE = os.environ.get("TASK_WHOLE") == "1"
 MAX_READ = 10_000_000  # bytes; the evaluator returns no more of one file
 MAX_IMAGE = 5 << 20
 MAX_EXPANDED = 64 << 20
@@ -276,6 +280,31 @@ APP_TOOLS = [
 ]
 
 
+INCLUDE = {
+    "type": "string",
+    "description": (
+        'what to show in place beside the plain text, each as a [[...]] mark: "all", or'
+        " any of comments,tracked,footnotes,endnotes,headers,hidden,textboxes,notes,"
+        "formulas,embedded,annotations,fields. Without it the last line counts what"
+        ' was left out. Give "all" from the start for a document that governs the work'
+    ),
+}
+CLAUSE_TOOL = {
+    "name": "list_clauses",
+    "description": (
+        "List, by code, every clause, heading, list item and labelled table or sheet row of"
+        " a source document (.docx, .pdf, .xlsx, .xls, .csv, .md, .txt), each with its id,"
+        " place and first words. Use it for every document that governs the work, and give"
+        " each listed id a requirement row in your record."
+    ),
+    "inputSchema": _schema(
+        {
+            "path": {"type": "string"},
+            "offset": {"type": "integer", "description": "first unit to list, from 1"},
+        },
+        ["path"],
+    ),
+}
 MARKER_NOTE = (
     " A result that was shortened ends with a [SHORTENED: ...] line that gives the"
     " exact call for the next part."
@@ -308,10 +337,22 @@ def paged_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
   return out
 
 
+def whole_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+  """The paged tools as the plain4 flow has them."""
+  out = []
+  for tool in tools:
+    if tool["name"] == "read_document":
+      schema = tool["inputSchema"]
+      tool = {**tool, "inputSchema": {
+          **schema, "properties": {**schema["properties"], "include": INCLUDE}}}
+    out.append(tool)
+  return out + [{**CLAUSE_TOOL, "description": CLAUSE_TOOL["description"] + MARKER_NOTE}]
+
+
 def available_tools() -> list[dict[str, Any]]:
   """Returns the MCP tools exposed by this bridge server."""
   tools = TOOLS + APP_TOOLS if INDIRECT_SERVERS else TOOLS
-  return paged_tools(tools) if PAGED else tools
+  return whole_tools(paged_tools(tools)) if WHOLE else paged_tools(tools) if PAGED else tools
 
 
 def relay(route: str, **fields: Any) -> dict[str, Any]:
@@ -721,6 +762,12 @@ def seen(path: str, **fields: Any) -> None:
     pass
 
 
+# read_file hands these to the document reader in the plain4 flow
+DOCUMENTS = frozenset(
+    ".pdf .docx .docm .dotx .xlsx .xlsm .xltx .xls .pptx .pptm .eml".split())
+PLAIN_TEXT = "\n[nothing is left out of this view: a plain text file]"
+
+
 def read_file_paged(
     path: str, offset: int = 1, limit: int = 2000, start_char: int = 1
 ) -> list[dict[str, Any]]:
@@ -733,6 +780,8 @@ def read_file_paged(
     start_char: 1-based first character to return of line `offset`.
   """
   path = resolve(path)
+  if WHOLE and posixpath.splitext(path.lower())[1] in DOCUMENTS:
+    return read_document_paged(path)
   data = read_bytes(path)
   other = not_text(path, data)
   if other:
@@ -773,7 +822,7 @@ def read_file_paged(
     seen(path, start=start, end=end, total=total, text=body)
   if end == total:
     return text(body + (f"\n[lines {start}-{total} of {total}: the end of the file]"
-                        if start > 1 or char > 1 else ""))
+                        if start > 1 or char > 1 else "") + (PLAIN_TEXT if WHOLE else ""))
   size = sum(map(len, lines))
   what = [f"lines {start}-{end} of {total}"] if end >= start else []
   if cut:
@@ -854,13 +903,21 @@ def read_document(
 
 def read_document_paged(
     path: str, pages: str | None = None, rows: str | None = None,
-    formulas: bool = False, offset: int = 1
+    formulas: bool = False, offset: int = 1, include: str | None = None
 ) -> list[dict[str, Any]]:
-  """read_document in the plain3 flow (documents.render_paged)."""
+  """read_document in the plain3 and plain4 flows (documents.render_paged)."""
   r = relay("tools/read", path=path, pages=pages, rows=rows, formulas=formulas,
-            offset=offset)
+            offset=offset, **({"include": include} if include else {}))
   if not r.get("ok"):
     raise ValueError(r.get("error") or f"could not read {path}")
+  return text(r.get("text") or "")
+
+
+def list_clauses(path: str, offset: int = 1) -> list[dict[str, Any]]:
+  """Returns the clauses and labelled rows of a document (register.py)."""
+  r = relay("tools/clauses", path=path, offset=offset)
+  if not r.get("ok"):
+    raise ValueError(r.get("error") or f"could not list {path}")
   return text(r.get("text") or "")
 
 
@@ -888,6 +945,7 @@ HANDLERS = {
 PAGED_HANDLERS = {
     "read_file": read_file_paged,
     "read_document": read_document_paged,
+    **({"list_clauses": list_clauses} if WHOLE else {}),
 }
 
 

@@ -1,4 +1,4 @@
-"""Which parts of the task's source files the agent has been shown (plain3).
+"""Which parts of the task's source files the agent has been shown (plain3, plain4).
 
 The source files are those that exist when the run starts, so nothing the agent
 makes is one of them. The relay's tools report what they delivered, after any
@@ -6,6 +6,10 @@ shortening: lines of a text file, characters of a page or rows of a sheet, and
 the area of a page or picture that was viewed. A shell command that prints a
 source file (shellreads.py) counts too: in full after `cat`, else as a part of
 unknown extent.
+
+In the plain4 flow a document counts as shown only when what its text leaves out
+(dropped.py) was fetched as well, and the clauses that `list_clauses` returned are
+kept here (register.py).
 
 The record is kept in the harness and saved in the work folder, so that a
 restarted harness goes on with it.
@@ -21,6 +25,7 @@ import shlex
 import time
 from typing import Any
 
+import dropped
 import shellreads
 import taskbridge
 
@@ -29,6 +34,8 @@ MAX_LISTED = 12  # files named in the prompt, unless PLE_MAX_UNREAD says otherwi
 MAX_REFERENCES = 20  # a text that names more files is a listing, not a reference
 MAX_RANGES = 6  # gaps named for one file
 SAVE_SEC = 15
+# How much of a document counts as unread while only its comments or the like are.
+LOST_SHARE = 0.05
 # Folders to look in when the task's own folder is the whole disk.
 INPUT_ROOTS = ("/app", "/workspace", "/filesystem", "/data", "/mnt", "/home", "/inputs")
 NOT_INPUT = ("/proc", "/sys", "/dev", "/run", "/usr", "/opt", "/lib", "/lib64", "/bin",
@@ -121,12 +128,14 @@ class Reads:
     entry["lines"] = {"total": total, "seen": merge(
         (old.get("seen") or [] if old.get("total") == total else []) + [[start, end]])}
 
-  def parts(self, path: str, unit: str, count: int, shown: list[dict[str, Any]]) -> None:
+  def parts(self, path: str, unit: str, count: int, shown: list[dict[str, Any]],
+            view: str = "units") -> None:
     """Notes parts of pages, slides, sheets: `n`, `what`, `start`, `end`, `total`.
 
-    `blank` marks a page without text, which only a view can show.
+    `blank` marks a page without text, which only a view can show. `view` keeps
+    the plain text apart from the text with marks, whose parts differ (plain4).
     """
-    units = self._units(path, unit, count)
+    units = self._units(path, unit, count, view)
     for part in shown:
       old = units["parts"].get(str(part["n"])) or {}
       ranges = old.get("seen") or [] if old.get("total") == part["total"] else []
@@ -134,12 +143,42 @@ class Reads:
           "what": part["what"], "total": part["total"], "blank": bool(part.get("blank")),
           "seen": merge(ranges + [[part["start"], part["end"]]])}
 
-  def _units(self, path: str, unit: str, count: int) -> dict[str, Any]:
+  def _units(self, path: str, unit: str, count: int, view: str = "units") -> dict[str, Any]:
     entry = self._file(path)
-    units = entry.get("units")
+    units = entry.get(view)
     if not units or units["count"] != count:
-      units = entry["units"] = {"unit": unit, "count": count, "parts": {}, "boxes": {}}
+      units = entry[view] = {"unit": unit, "count": count, "parts": {}, "boxes": {}}
     return units
+
+  def whole(self, path: str, shown: tuple[str, int, list[dict[str, Any]]], extras: Any,
+            kinds: tuple[str, ...], text: str) -> None:
+    """Notes a read of the plain4 flow, and which left-out items it showed.
+
+    Args:
+      path: The file.
+      shown: The unit, how many there are, and the parts shown, as for `parts`.
+      extras: What the document holds beside its text (dropped.Extras).
+      kinds: The kinds of it that this read was asked for.
+      text: What the agent saw.
+    """
+    self.parts(path, *shown, view="marked" if kinds else "units")
+    entry = self._file(path)
+    entry["extras"] = {"counts": extras.lost(),
+                       "formulas": {str(n): c for n, c in extras.formula_sheets.items()}}
+    if "formulas" in kinds:
+      self.parts(path, *shown, view="formulas")
+    if kinds:
+      marks = entry.setdefault("marks", {})
+      for kind, numbers in dropped.shown(text).items():
+        marks[kind] = merge(marks.get(kind, []) + [[n, n] for n in numbers])
+
+  def clauses(self, path: str, units: list[dict[str, Any]], start: int, end: int) -> None:
+    """Notes the units of a document that `list_clauses` returned (plain4)."""
+    entry = self._file(path)
+    old = entry.get("clauses") or {}
+    entry["clauses"] = {"units": units, "seen": merge(
+        (old.get("seen") or [] if len(old.get("units") or []) == len(units) else [])
+        + ([[start, end]] if end >= start else []))}
 
   def view(self, path: str, text: str) -> None:
     """Notes a page or picture shown by `view`, from the line that describes it."""
@@ -298,6 +337,40 @@ class Reads:
 
   def left(self, entry: dict[str, Any]) -> tuple[float, str]:
     """The share of a file that was never shown, and which part that is."""
+    share, what = self.text_left(entry)
+    if entry.get("marked"):  # the plain4 reader's view with marks holds the text too
+      plain, parts = entry.get("units") or {}, dict(entry["marked"]["parts"])
+      if plain.get("count") == entry["marked"]["count"] and plain["unit"] != "part":
+        for n, part in plain["parts"].items():  # a page counts by its fuller view
+          if n not in parts or not gaps(part["seen"], part["total"]):
+            parts[n] = part
+      share, what = min((share, what), self.text_left({"units": {
+          **entry["marked"], "parts": parts, "boxes": plain.get("boxes") or {}}}))
+    lost = self.extras_left(entry)
+    if not lost:
+      return share, what
+    note = "never shown in place: " + ", ".join(
+        f"{n} of {k}" for k, n in lost.items()) + (
+            f' (read_document with include="{",".join(lost)}")')
+    return max(share, LOST_SHARE), f"{what}; {note}" if what else note
+
+  def extras_left(self, entry: dict[str, Any]) -> dict[str, int]:
+    """How many left-out items of each kind the agent has not been shown (plain4)."""
+    extras, out = entry.get("extras") or {}, {}
+    for kind, count in (extras.get("counts") or {}).items():
+      if kind == "formulas":
+        parts = (entry.get("formulas") or {}).get("parts") or {}
+        missing = sum(c for n, c in extras["formulas"].items() if n not in parts
+                      or gaps(parts[n]["seen"], parts[n]["total"]))
+      else:
+        missing = sum(b - a + 1 for a, b in gaps(
+            (entry.get("marks") or {}).get(kind) or [], count))
+      if missing:
+        out[kind] = missing
+    return out
+
+  def text_left(self, entry: dict[str, Any]) -> tuple[float, str]:
+    """`left` for the plain text alone."""
     shell = entry.get("shell")
     if shell == shellreads.FULL:
       return 0.0, ""
@@ -377,7 +450,8 @@ class Reads:
         continue
       done.add(real[path])
       entry = known.get(path) or known.get(real[path]) or {}
-      opened = entry.get("lines") or entry.get("units") or entry.get("shell")
+      opened = (entry.get("lines") or entry.get("units") or entry.get("marked")
+                or entry.get("shell"))
       if not opened and (entry.get("unreadable")
                          or posixpath.splitext(path.lower())[1] in UNREADABLE):
         unreadable.append(path)

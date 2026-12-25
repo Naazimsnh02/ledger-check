@@ -24,6 +24,9 @@ the agent can read documents in a container without PDF or Office software, and
 nothing is written there. A call returns at most `MAX_CHARS` characters and
 says how to ask for the rest.
 
+In the plain4 flow each result also ends with a line that counts what the text
+leaves out, and `include` shows it in place (dropped.py).
+
 `open_document` works on bytes alone, so other parts of the harness can reuse it
 for a file's text.
 """
@@ -174,22 +177,31 @@ def _para_text(p) -> str:
   return "".join(bits)
 
 
-def _para_line(p) -> str:
-  """A Word paragraph as a line, with `#` for a heading and `-` for a list."""
-  text = _para_text(p).strip()
-  if not text:
-    return ""
+def _para_lead(p) -> str:
+  """What goes before a Word paragraph: `#` for a heading, `-` for a list."""
   style = deliverables._attr(deliverables._child(p, "pPr", "pStyle"), "val")  # pylint: disable=protected-access
   level = deliverables._attr(deliverables._child(p, "pPr", "outlineLvl"), "val")  # pylint: disable=protected-access
   heading = re.fullmatch(r"(?i)heading\s*(\d)", style)
   if re.fullmatch(r"(?i)title", style):
-    return f"# {text}"
+    return "# "
   if heading or level.isdigit():
     depth = int(heading[1]) if heading else int(level) + 1
-    return f"{'#' * min(max(depth, 1), 6)} {text}"
+    return f"{'#' * min(max(depth, 1), 6)} "
   if deliverables._child(p, "pPr", "numPr") is not None:  # pylint: disable=protected-access
-    return f"- {text}"
-  return text
+    return "- "
+  return ""
+
+
+def _para_line(p) -> str:
+  """A Word paragraph as a line, with `#` for a heading and `-` for a list."""
+  text = _para_text(p).strip()
+  return _para_lead(p) + text if text else ""
+
+
+def _note_text(node) -> str:
+  """The plain text of a footnote, endnote or comment."""
+  return " ".join(filter(None, (
+      _para_text(p).strip() for p in deliverables._all(node, "p"))))  # pylint: disable=protected-access
 
 
 def _word_blocks(node, out: list[str]) -> None:
@@ -310,9 +322,8 @@ def _slide_lines(zf, part: str) -> list[str]:
   return out
 
 
-def _pptx(data: bytes) -> Document:
-  """A PowerPoint deck, slide by slide, with each slide's notes."""
-  zf = deliverables._zip(data)  # pylint: disable=protected-access
+def _slides(zf) -> list[str]:
+  """The deck's slide parts, in the order they are shown."""
   main = deliverables._office_main(  # pylint: disable=protected-access
       zf, "ppt/presentation.xml", "presentationml.presentation.main"
   )
@@ -326,11 +337,16 @@ def _pptx(data: bytes) -> Document:
       )
       if rid in rels
   ]
-  if not slides:
-    slides = sorted(
-        (n for n in zf.namelist() if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)),
-        key=lambda n: int(re.findall(r"\d+", n)[-1]),
-    )
+  return slides or sorted(
+      (n for n in zf.namelist() if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)),
+      key=lambda n: int(re.findall(r"\d+", n)[-1]),
+  )
+
+
+def _pptx(data: bytes) -> Document:
+  """A PowerPoint deck, slide by slide, with each slide's notes."""
+  zf = deliverables._zip(data)  # pylint: disable=protected-access
+  slides = _slides(zf)
   if not slides:
     raise Unreadable("the deck has no slides")
 
@@ -833,6 +849,8 @@ def render_paged(
     rows: str | None = None,
     formulas: bool = False,
     offset: int = 1,
+    include: str = "",
+    tail: str = "",
 ) -> tuple[str, list[dict[str, Any]]]:
   """`render` for the plain3 flow: a shorter page that ends with a marker.
 
@@ -844,6 +862,8 @@ def render_paged(
     rows: Excel only: which rows, as the agent asked.
     formulas: Excel only: whether formulas are shown, for the next call.
     offset: First character to show of the first unit asked for, from 1.
+    include: The kinds of left-out content shown, for the next call (plain4).
+    tail: A last line, after the marker (plain4).
 
   Returns:
     The text, under `taskbridge.PAGE_TEXT` characters, and what it shows of each
@@ -863,7 +883,7 @@ def render_paged(
       + (" (" + "; ".join(doc.notes) + ")" if doc.notes else "")
   )
   room = max(2000, taskbridge.PAGE_TEXT - len(head) - 900 - 2 * len(path)
-             - 2 * len(str(pages or "")))
+             - 2 * len(str(pages or "")) - len(tail) - 2 * len(include))
   blocks, used, whole, seen, partial, ends = [], 0, [], [], "", None
   for i, n in enumerate(wanted):
     label, full = doc.get(n)
@@ -906,7 +926,7 @@ def render_paged(
   if ends is None:
     if len(whole) < doc.count:
       body += (f"\n[{doc.unit} {_ranges(whole)} of {doc.count} shown, as asked]")
-    return body, seen
+    return body + tail, seen
   at, end = ends
   shown = " and ".join(x for x in (
       f"{doc.unit} {_ranges(whole)} of {doc.count}" if whole else "", partial) if x)
@@ -918,10 +938,12 @@ def render_paged(
     call["rows"] = rows
   if formulas:
     call["formulas"] = True
+  if include:
+    call["include"] = include
   if end:
     call["offset"] = end + 1
   return body + taskbridge.shortened(
-      shown, taskbridge.next_call("read_document", **call)), seen
+      shown, taskbridge.next_call("read_document", **call)) + tail, seen
 
 
 def read_paged(
@@ -945,10 +967,50 @@ def read_paged(
           (doc.unit, doc.count, seen))
 
 
-def routes(checks: gate.Gate, reads: Any = None) -> dict[str, Any]:
+def read_whole(
+    path: str,
+    data: bytes,
+    pages: str | None = None,
+    rows: str | None = None,
+    formulas: bool = False,
+    offset: int = 1,
+    include: str = "",
+) -> tuple[str, str, tuple[str, int, list[dict[str, Any]]], Any, tuple[str, ...]]:
+  """`read_paged` for the plain4 flow: it ends with what the text leaves out.
+
+  Returns:
+    What `read_paged` returns, then what the document holds beside its text
+    (`dropped.Extras`) and the kinds of it that were asked for.
+  """
+  import dropped  # pylint: disable=g-import-not-at-top
+
+  row_span(rows)
+  kinds = dropped.kinds_of(include)
+  if formulas and "formulas" not in kinds:
+    kinds += ("formulas",)
+  with PDFIUM:
+    extras = dropped.look(path, data)
+    doc = (dropped.open_marked(path, data, kinds) if kinds else open_document(path, data))
+    doc.notes = [x for x in doc.notes if not x.startswith("formulas: true")]
+    try:
+      tail = dropped.line(path, extras, kinds, taskbridge.next_call(
+          "read_document", path=path)[:-1] + ", include=")
+      text, seen = render_paged(path, doc, len(data), pages, rows, formulas, offset,
+                                ",".join(k for k in kinds if k != "formulas" or not formulas)
+                                if include else "", tail)
+    finally:
+      if doc.close is not None:
+        doc.close()
+  return (text, f"{doc.kind}, {doc.count} {doc.unit}(s), {len(text):,} characters"
+          + (f", with {','.join(kinds)}" if kinds else ""),
+          (doc.unit, doc.count, seen), extras, kinds)
+
+
+def routes(checks: gate.Gate, reads: Any = None, whole: bool = False) -> dict[str, Any]:
   """The relay route of the `read_document` tool, for `gate.GateRelay`.
 
-  With `reads` (sources.Reads, the plain3 flow) results are paged and noted there.
+  With `reads` (sources.Reads, the plain3 flow) results are paged and noted there;
+  with `whole` (the plain4 flow) they also say what the text leaves out.
   """
 
   async def read(fields: dict[str, Any]) -> dict[str, Any]:
@@ -966,6 +1028,13 @@ def routes(checks: gate.Gate, reads: Any = None) -> dict[str, Any]:
                bool(fields.get("formulas")))
       if reads is None:
         text, summary = await asyncio.to_thread(read_text, *asked)
+      elif whole:
+        text, summary, shown, extras, kinds = await asyncio.to_thread(
+            read_whole, *asked, fields.get("offset") or 1,
+            str(fields.get("include") or ""))
+        reads.whole(path, shown, extras, kinds, text)
+        reads.mention(path, text)
+        await reads.save()
       else:
         text, summary, shown = await asyncio.to_thread(
             read_paged, *asked, fields.get("offset") or 1)
