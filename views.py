@@ -364,8 +364,11 @@ def view(
   return f"{path}: {text}", image, mime
 
 
-def routes(checks: gate.Gate) -> dict[str, Any]:
-  """The relay route of the `view` tool, for `gate.GateRelay`."""
+def routes(checks: gate.Gate, reads: Any = None) -> dict[str, Any]:
+  """The relay route of the `view` tool, for `gate.GateRelay`.
+
+  `reads` (sources.Reads, the plain3 flow) notes what was shown.
+  """
 
   async def show(fields: dict[str, Any]) -> dict[str, Any]:
     path = str(fields.get("path") or "").strip()
@@ -400,6 +403,9 @@ def routes(checks: gate.Gate) -> dict[str, Any]:
         f"view {path}: page {page}, region {region or 'all'}, {len(image):,}"
         f" bytes {mime}"[:500],
     )
+    if reads is not None:
+      reads.view(path, text)
+      await reads.save()
     return {
         "ok": True,
         "text": text,

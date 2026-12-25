@@ -76,6 +76,105 @@ MAX_BODY = 64 << 20
 DEFAULT_MCP_MAX_TEXT = 40_000
 # The evaluator keeps this much of one log message and of one tool result.
 LOG_CHARS = 20_000
+# What one tool result holds at most in the plain3 flow, its closing marker
+# included: below LOG_CHARS, so that a cut there never removes the marker.
+PAGE_TEXT = 19_000
+APP_OUT_DIR = "/tmp/plekit-out/apps"
+# A request with this header gets an app's result whole: task_mcp.py pages it.
+RAW_HEADER = "x-ple-raw"
+
+
+def next_call(tool: str, **args: Any) -> str:
+  """A tool call as the agent would write it: `read_file(path="/a", offset=3)`."""
+  return f"{tool}(" + ", ".join(
+      f"{k}={json.dumps(v, ensure_ascii=False)}" for k, v in args.items()) + ")"
+
+
+def shortened(shown: str, call: str) -> str:
+  """The line that ends every shortened result (plain3)."""
+  return f"\n[SHORTENED: showed {shown}. Next part: {call}]"
+
+
+def head_end(text: str, room: int) -> int:
+  """Where to cut `text` within `room` characters: at a line end if one is near."""
+  if len(text) <= room:
+    return len(text)
+  end = text.rfind("\n", 0, room) + 1
+  return end if end >= room // 2 else room
+
+
+def rest_of(shown: str, path: str) -> str:
+  """The read_file call for what follows `shown`, the start of the file `path`."""
+  lines = shown.splitlines()
+  if shown.endswith("\n"):
+    return next_call("read_file", path=path, offset=len(lines) + 1)
+  return next_call("read_file", path=path, offset=len(lines),
+                   start_char=len(lines[-1]) + 1)
+
+
+def first_page(text: str, path: str | None) -> str:
+  """The start of a long result, and how to read the rest from its copy at `path`."""
+  if len(text) <= PAGE_TEXT:
+    return text
+  shown = text[: head_end(text, PAGE_TEXT - 600)]
+  what = (f"the first {len(shown):,} of {len(text):,} characters (lines"
+          f" 1-{len(shown.splitlines()):,} of {len(text.splitlines()):,})")
+  call = rest_of(shown, path) if path else (
+      "none, the rest was not kept; ask the tool for a smaller part")
+  return shown + shortened(what, call)
+
+
+def structured_text(result: dict[str, Any]) -> str:
+  """A tool's structured result as text, or "" when its text already has it."""
+  data = result.get("structuredContent")
+  if not data:
+    return ""
+  # Servers wrap a plain value as {"result": value}.
+  same = [data]
+  if isinstance(data, dict) and list(data) == ["result"]:
+    same.append(data["result"])
+  for block in result.get("content") or []:
+    shown = block.get("text") if isinstance(block, dict) else None
+    if not isinstance(shown, str):
+      continue
+    if shown in same:
+      return ""
+    try:
+      if json.loads(shown) in same:
+        return ""
+    except ValueError:
+      pass
+  return "structured result: " + json.dumps(data, ensure_ascii=False)
+
+
+def page_mcp_result(
+    result: dict[str, Any], keep: Any, structured: bool = False
+) -> tuple[dict[str, Any], bool]:
+  """Shortens an app's result to its first page (plain3).
+
+  Args:
+    result: MCP `tools/call` result object.
+    keep: Called with the whole text; returns the path of its copy, or None.
+    structured: Whether to add the structured result to the text. Without it
+      `structuredContent` stays as it is, whole, for the client.
+
+  Returns:
+    A tuple of `(possibly_copied_result, changed)`.
+  """
+  content = result.get("content")
+  if not isinstance(content, list):
+    return result, False
+  is_text = lambda b: (isinstance(b, dict) and b.get("type") == "text"
+                       and isinstance(b.get("text"), str))
+  texts = [b["text"] for b in content if is_text(b)]
+  extra = structured_text(result) if structured else ""
+  whole = "\n".join(texts + ([extra] if extra else []))
+  if len(whole) <= PAGE_TEXT:
+    if not extra:
+      return result, False
+    return {**result, "content": content + [{"type": "text", "text": extra}]}, True
+  page = {"type": "text", "text": first_page(whole, keep(whole))}
+  return {**result, "content": [b for b in content if not is_text(b)] + [page]}, True
 
 
 def log_read_chars() -> int:
@@ -219,13 +318,14 @@ def _is_tools_call(body: bytes) -> bool:
 
 
 def _truncate_json_msg(
-    data: Any, max_chars: int, feedback=None
+    data: Any, max_chars: int, feedback=None, cut=None
 ) -> tuple[Any, bool]:
   """Applies `truncate_mcp_result` to a JSON-RPC object or batch list."""
   if isinstance(data, dict):
     result = data.get("result")
     if isinstance(result, dict):
-      new_result, changed = truncate_mcp_result(result, max_chars)
+      new_result, changed = (
+          cut(result) if cut else truncate_mcp_result(result, max_chars))
       if feedback:
         note = feedback()
         if note:
@@ -246,7 +346,7 @@ def _truncate_json_msg(
     out = []
     any_changed = False
     for item in data:
-      new_item, changed = _truncate_json_msg(item, max_chars, feedback)
+      new_item, changed = _truncate_json_msg(item, max_chars, feedback, cut)
       out.append(new_item)
       any_changed = any_changed or changed
     return (out, True) if any_changed else (data, False)
@@ -254,7 +354,8 @@ def _truncate_json_msg(
 
 
 def truncate_mcp_http_body(
-    body: bytes, content_type: str, max_chars: int = DEFAULT_MCP_MAX_TEXT, feedback=None
+    body: bytes, content_type: str, max_chars: int = DEFAULT_MCP_MAX_TEXT, feedback=None,
+    cut=None
 ) -> bytes:
   """Truncates oversized `tools/call` text in a JSON or SSE HTTP response body.
 
@@ -262,6 +363,7 @@ def truncate_mcp_http_body(
     body: Raw HTTP response body bytes.
     content_type: Response `Content-Type` header value.
     max_chars: Maximum combined character budget for text blocks.
+    cut: Shortens a result in place of `truncate_mcp_result`.
 
   Returns:
     The original `body` if unchanged, or the re-serialized UTF-8 bytes.
@@ -290,7 +392,7 @@ def truncate_mcp_http_body(
         parsed = json.loads("\n".join(data_lines))
       except ValueError:
         continue
-      new_data, changed = _truncate_json_msg(parsed, max_chars, feedback)
+      new_data, changed = _truncate_json_msg(parsed, max_chars, feedback, cut)
       if changed:
         other = [ln for ln in lines_in if not ln.startswith("data:")]
         other.append(f"data: {json.dumps(new_data)}")
@@ -303,7 +405,7 @@ def truncate_mcp_http_body(
       parsed = json.loads(text)
     except ValueError:
       return body
-    new_data, changed = _truncate_json_msg(parsed, max_chars, feedback)
+    new_data, changed = _truncate_json_msg(parsed, max_chars, feedback, cut)
     return json.dumps(new_data).encode("utf-8") if changed else body
   return body
 
@@ -952,6 +1054,8 @@ class Relay:
     self.url = ""
     self._server = None
     self.max_mcp_text = mcp_max_text(max_mcp_text)
+    self.paged = False  # plain3: app results end with a marker, the rest is kept
+    self._kept = 0
     self.feedback = None
     self.direct_servers = set()
 
@@ -1220,13 +1324,39 @@ class Relay:
         and reply["status"] < 400
         and (self.max_mcp_text > 0 or feedback)
         and _is_tools_call(body)
+        and not (self.paged and any(k.lower() == RAW_HEADER for k in headers))
     ):
       ct = next(
           (v for k, v in reply["headers"].items() if k.lower() == "content-type"),
           "",
       )
-      resp_body = truncate_mcp_http_body(resp_body, ct, self.max_mcp_text, feedback)
+      if self.paged:
+        resp_body = await self._page(resp_body, ct, feedback, str(server["name"]))
+      else:
+        resp_body = truncate_mcp_http_body(resp_body, ct, self.max_mcp_text, feedback)
     return reply["status"], back, resp_body
+
+  async def _page(self, body: bytes, ct: str, feedback: Any, name: str) -> bytes:
+    """Shortens an app's result and keeps the whole text in the container."""
+    copies: dict[str, str] = {}
+
+    def keep(text: str) -> str:
+      self._kept += 1
+      safe = re.sub(r"[^A-Za-z0-9_-]", "_", name)[:40]
+      path = f"{APP_OUT_DIR}/{safe}_{self.token[:8]}_{self._kept}.txt"
+      copies[path] = text
+      return path
+
+    paged = truncate_mcp_http_body(
+        body, ct, self.max_mcp_text, feedback, lambda r: page_mcp_result(r, keep))
+    try:
+      for path, text in copies.items():
+        await self.session.write_file(path, text.encode("utf-8", "replace"))
+    except TaskError:  # the marker must not name a file that is not there
+      paged = truncate_mcp_http_body(
+          body, ct, self.max_mcp_text, feedback,
+          lambda r: page_mcp_result(r, lambda _: None))
+    return paged
 
 
 def mcp_target(server_url: str, tail: str, query: str) -> str:

@@ -797,28 +797,184 @@ def read_text(
   return text, f"{doc.kind}, {doc.count} {doc.unit}(s), {len(text):,} characters"
 
 
-def routes(checks: gate.Gate) -> dict[str, Any]:
-  """The relay route of the `read_document` tool, for `gate.GateRelay`."""
+_ROW = re.compile(r"row (\d+): ")
+
+
+def _rows_of(text: str, span: tuple[int, int] | None) -> str:
+  """The rows of a sheet's text within `span`, with its other lines."""
+  if not span:
+    return text
+  kept, rows = [], 0
+  for line in text.split("\n"):
+    row = _ROW.match(line)
+    if row and not span[0] <= int(row[1]) <= span[1]:
+      continue
+    rows += bool(row)
+    kept.append(line)
+  return "\n".join(kept) if rows else "(no values in these rows)"
+
+
+def _seen_rows(whole: str, shown: str) -> tuple[int, int, int] | None:
+  """First, last and total row that `shown` completes, out of a sheet's text."""
+  every = [int(m[1]) for m in map(_ROW.match, whole.split("\n")) if m]
+  here = [int(m[1]) for m in map(_ROW.match, shown.split("\n")) if m]
+  if not every or not here:
+    return None
+  # empty rows are not printed: those above the first one shown count as shown
+  before = [n for n in every if n < here[0]]
+  return (before[-1] if before else 0) + 1, here[-1], every[-1]
+
+
+def render_paged(
+    path: str,
+    doc: Document,
+    size: int,
+    pages: str | None = None,
+    rows: str | None = None,
+    formulas: bool = False,
+    offset: int = 1,
+) -> tuple[str, list[dict[str, Any]]]:
+  """`render` for the plain3 flow: a shorter page that ends with a marker.
+
+  Args:
+    path: The file's path, as the agent gave it.
+    doc: The opened document, with every row of a workbook.
+    size: The file's size in bytes.
+    pages: Which units, as the agent asked (see `select`).
+    rows: Excel only: which rows, as the agent asked.
+    formulas: Excel only: whether formulas are shown, for the next call.
+    offset: First character to show of the first unit asked for, from 1.
+
+  Returns:
+    The text, under `taskbridge.PAGE_TEXT` characters, and what it shows of each
+    unit, for `sources.Reads.parts`.
+
+  Raises:
+    ValueError: If `pages` or `offset` asks for nothing in the document.
+  """
+  wanted, span = select(pages, doc), row_span(rows)
+  names = ", ".join(doc.names)
+  if len(names) > 1000:
+    names = names[:1000] + f" ... {len(doc.names)} names in all; ask by number"
+  head = (
+      f"{path}: {doc.kind}, {doc.count} {doc.unit}{'s' if doc.count != 1 else ''}"
+      + (f" ({names})" if names else "")
+      + f", {deliverables._size(size)}."  # pylint: disable=protected-access
+      + (" (" + "; ".join(doc.notes) + ")" if doc.notes else "")
+  )
+  room = max(2000, taskbridge.PAGE_TEXT - len(head) - 900 - 2 * len(path)
+             - 2 * len(str(pages or "")))
+  blocks, used, whole, seen, partial, ends = [], 0, [], [], "", None
+  for i, n in enumerate(wanted):
+    label, full = doc.get(n)
+    full = full.strip()
+    text = _rows_of(full, span) if doc.unit == "sheet" else full
+    skip = taskbridge.positive_int(offset, 1) - 1 if i == 0 else 0
+    if skip and skip >= len(text):
+      raise ValueError(f"offset {skip + 1} is past the end: {label} has"
+                       f" {len(text)} characters")
+    title = f"--- {label}" + (f", from character {skip + 1:,}" if skip else "") + " ---\n"
+    left = room - used - len(title)
+    fits = len(text) - skip <= left
+    if not fits and blocks:
+      ends = i, 0
+      break
+    end = len(text) if fits else skip + taskbridge.head_end(text[skip:], left)
+    blocks.append(title + text[skip:end] + "\n")
+    used += len(blocks[-1]) + 1
+    if doc.unit == "sheet":
+      # a row counts once its last character was shown
+      done = text[skip:end] if end == len(text) or text[end - 1] == "\n" else (
+          text[skip:end].rpartition("\n")[0])
+      if skip and text[skip - 1] != "\n":  # the row begun in the part before
+        done = text[text.rfind("\n", 0, skip) + 1 : skip] + done
+      got = _seen_rows(full, done)
+      if got:
+        seen.append(dict(n=n, what="rows", start=got[0], end=got[1], total=got[2]))
+      elif not _ROW.search(full):
+        seen.append(dict(n=n, what="rows", start=1, end=1, total=1))
+    else:
+      seen.append(dict(n=n, what="characters", start=skip + 1, end=end,
+                       total=len(full), blank="(no text" in label))
+    if fits:
+      whole.append(n)
+      continue
+    partial = f"characters {skip + 1:,}-{end:,} of {len(text):,} of {label}"
+    ends = i, end
+    break
+  body = head + "\n\n" + "\n".join(blocks)
+  if ends is None:
+    if len(whole) < doc.count:
+      body += (f"\n[{doc.unit} {_ranges(whole)} of {doc.count} shown, as asked]")
+    return body, seen
+  at, end = ends
+  shown = " and ".join(x for x in (
+      f"{doc.unit} {_ranges(whole)} of {doc.count}" if whole else "", partial) if x)
+  rest = _ranges(wanted[at + 1 if end else at :])
+  if rest:
+    shown += f"; {doc.unit} {rest} still to come"
+  call = dict(path=path, pages=_ranges(wanted[at:]))
+  if rows:
+    call["rows"] = rows
+  if formulas:
+    call["formulas"] = True
+  if end:
+    call["offset"] = end + 1
+  return body + taskbridge.shortened(
+      shown, taskbridge.next_call("read_document", **call)), seen
+
+
+def read_paged(
+    path: str,
+    data: bytes,
+    pages: str | None = None,
+    rows: str | None = None,
+    formulas: bool = False,
+    offset: int = 1,
+) -> tuple[str, str, tuple[str, int, list[dict[str, Any]]]]:
+  """`read_text` for the plain3 flow, with what was shown: unit, count, parts."""
+  row_span(rows)
+  with PDFIUM:
+    doc = open_document(path, data, formulas=formulas)
+    try:
+      text, seen = render_paged(path, doc, len(data), pages, rows, formulas, offset)
+    finally:
+      if doc.close is not None:
+        doc.close()
+  return (text, f"{doc.kind}, {doc.count} {doc.unit}(s), {len(text):,} characters",
+          (doc.unit, doc.count, seen))
+
+
+def routes(checks: gate.Gate, reads: Any = None) -> dict[str, Any]:
+  """The relay route of the `read_document` tool, for `gate.GateRelay`.
+
+  With `reads` (sources.Reads, the plain3 flow) results are paged and noted there.
+  """
 
   async def read(fields: dict[str, Any]) -> dict[str, Any]:
     path = str(fields.get("path") or "").strip()
     if not path:
       return {"ok": False, "error": "give the path of the file to read"}
+    data = None
     try:
       data, reason = await checks.fetch(path)
       if data is None:
         if reason.startswith(gate.TOO_LARGE):
           reason = "it is too large for the harness to copy"
         raise Unreadable(reason or "there is no file there")
-      text, summary = await asyncio.to_thread(
-          read_text,
-          path,
-          data,
-          fields.get("pages"),
-          fields.get("rows"),
-          bool(fields.get("formulas")),
-      )
+      asked = (path, data, fields.get("pages"), fields.get("rows"),
+               bool(fields.get("formulas")))
+      if reads is None:
+        text, summary = await asyncio.to_thread(read_text, *asked)
+      else:
+        text, summary, shown = await asyncio.to_thread(
+            read_paged, *asked, fields.get("offset") or 1)
+        reads.parts(path, *shown)
+        await reads.save()
     except (Unreadable, ValueError) as exc:
+      if reads is not None and isinstance(exc, Unreadable) and data:
+        if posixpath.splitext(path.lower())[1] not in IMAGES:
+          reads.unreadable(path, str(exc))
       await installed.log(checks.session, f"read {path}: failed: {exc}"[:500])
       return {"ok": False, "error": f"{path}: {exc}"}
     except Exception as exc:  # pylint: disable=broad-exception-caught

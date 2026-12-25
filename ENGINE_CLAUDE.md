@@ -9,8 +9,8 @@ engine and `submission.yaml` is not touched.
 | Variable | Default | Meaning |
 |---|---|---|
 | `PLE_ENGINE` | `agy` | `agy` or `claude`; any other value is refused |
-| `PLE_FLOW` | `v2` | `v2` (all stages), `plain` (one work turn, then the file check with at most 2 returns) or `plain2` (`plain` with extra working rules and one finish review before the file check); both engines |
-| `PLE_REVIEW` | on | `0` leaves the finish review out of `plain2` |
+| `PLE_FLOW` | `v2` | `v2` (all stages), `plain` (one work turn, then the file check with at most 2 returns), `plain2` (`plain` with extra working rules and one finish review before the file check) or `plain3` (`plain2` with the additions below); both engines |
+| `PLE_REVIEW` | on | `0` leaves the finish review out of `plain2` and `plain3` |
 | `PLE_LOG_READ_CHARS` | `20000` | characters of each file or document read that reach the log. The evaluator's own record stops at 20,000; above that the rest goes out as `read <path>: characters a-b` log lines. The run log is bounded, so a very high value can push other lines out |
 | `CLAUDE_BIN` | `/opt/harness/bin/claude` | the CLI |
 | `CLAUDE_MODEL` | `claude-opus-5-5` | `--model` |
@@ -20,6 +20,24 @@ engine and `submission.yaml` is not touched.
 | `CLAUDE_VERSION` | `2.1.358` | at install time: the version to install |
 
 `MODEL_NAME` must still be set; token use is reported under that name.
+
+## `PLE_FLOW=plain3`
+
+- Tool results stay under 19,000 characters, below the 20,000 at which the evaluator's
+  record of a result stops. A shortened one ends with `[SHORTENED: showed ... Next part:
+  <call>]`. The switch for the tools is `TASK_PAGED=1`, set in the bridge's environment.
+  An app server that the CLI calls directly keeps its `structuredContent` whole.
+- `sources.py` notes what `read_file`, `read_document` and `view` delivered of each source
+  file (`/tmp/ple/reads.json`). The review starts with what was never shown. Reads by shell
+  commands are not tracked.
+- The agent keeps `/tmp/ple/record.csv`; the task's text is in `/tmp/ple/brief.md`. Log
+  lines: `sources:`, `record:`, `compaction:`.
+- A `system` event with subtype `compact_boundary` in the stream counts as a compaction.
+  After that turn, a turn in the same session has the agent reread its record (at most 2 per
+  task). `agy` has no known event for this, so nothing is detected there.
+- Not yet seen in a real run: the event on standard output. Its field names
+  (`compact_metadata.pre_tokens`, `post_tokens`) come from the CLI's program text; session
+  files on disk have `compactMetadata.preTokens`, and both are read.
 
 ## Command
 

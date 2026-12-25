@@ -45,6 +45,10 @@ RELAY = os.environ["TASK_RELAY_URL"]
 WORKDIR = os.environ.get("TASK_WORKDIR", "/")
 # characters of one tool result; serve.py lowers it through TASK_MAX_TEXT
 MAX_TEXT = int(os.environ.get("TASK_MAX_TEXT") or 40_000)
+# Set by serve.py in the plain3 flow: a shortened result ends with a marker that
+# gives the call for the next part, and what was shown is reported to the relay.
+PAGED = os.environ.get("TASK_PAGED") == "1"
+MAX_READ = 10_000_000  # bytes; the evaluator returns no more of one file
 MAX_IMAGE = 5 << 20
 MAX_EXPANDED = 64 << 20
 _image_lock = threading.Lock()
@@ -272,9 +276,42 @@ APP_TOOLS = [
 ]
 
 
+MARKER_NOTE = (
+    " A result that was shortened ends with a [SHORTENED: ...] line that gives the"
+    " exact call for the next part."
+)
+
+
+def paged_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+  """The tools as the plain3 flow describes them, with arguments for later parts."""
+  more = {
+      "read_file": {"start_char": {
+          "type": "integer",
+          "description": "first character to return of line `offset`, from 1, to"
+                         " continue inside a very long line",
+      }},
+      "read_document": {"offset": {
+          "type": "integer",
+          "description": "first character to return of the first page, slide, sheet"
+                         " or part asked for, from 1, to continue inside a long one",
+      }},
+  }
+  out = []
+  for tool in tools:
+    name, schema = tool["name"], tool["inputSchema"]
+    if name in ("shell", "read_file", "read_document", "app_tools", "app_call"):
+      about = tool["description"].replace(
+          " Returns about 6,000 tokens at most and says how to ask for the rest.", "")
+      tool = {**tool, "description": about + MARKER_NOTE, "inputSchema": {
+          **schema, "properties": {**schema["properties"], **more.get(name, {})}}}
+    out.append(tool)
+  return out
+
+
 def available_tools() -> list[dict[str, Any]]:
   """Returns the MCP tools exposed by this bridge server."""
-  return TOOLS + APP_TOOLS if INDIRECT_SERVERS else TOOLS
+  tools = TOOLS + APP_TOOLS if INDIRECT_SERVERS else TOOLS
+  return paged_tools(tools) if PAGED else tools
 
 
 def relay(route: str, **fields: Any) -> dict[str, Any]:
@@ -320,6 +357,8 @@ def clip(content: str) -> str:
   Returns:
     The original string if within `MAX_TEXT`, or a middle-truncated string.
   """
+  if PAGED:
+    return kept_page(content)
   if len(content) <= MAX_TEXT:
     return content
   return (
@@ -344,6 +383,13 @@ def read_bytes(path: str) -> bytes:
   r = relay("read_file", path=path)
   if not r.get("ok"):
     raise ValueError(r.get("error") or f"could not read {path}")
+  if r.get("truncated") and PAGED:
+    first = taskbridge.next_call(
+        "shell", command=f"tail -c +1 {shlex.quote(path)} | head -c 7500")
+    raise ValueError(
+        f"{path} is {r.get('size')} bytes, over the 10 MB a read returns. Read it"
+        f" in parts: {first}, then the same with 7500 added to the first number"
+    )
   if r.get("truncated"):
     raise ValueError(
         f"{path} is {r.get('size')} bytes, over the 10 MB a read returns; work"
@@ -440,6 +486,11 @@ def shell(command: str, timeout_sec: int = 600) -> list[dict[str, Any]]:
       pass  # retain the original timeout even when the task has expired
   header, _, body = output.partition("\n")
   size = header.removeprefix(marker)
+  if PAGED:
+    known = header.startswith(marker) and size.isdigit() and len(size) < 20
+    return text(status + "\n" + (
+        shell_page(body, int(size), path) if known else
+        shell_page(output, None, path, lost=bool(r.get("truncated")))))
   if header.startswith(marker) and size.isdigit() and len(size) < 20:
     if int(size) > SHELL_PREVIEW or timed:
       label = "partial capture" if timed else "saved"
@@ -454,6 +505,37 @@ def shell(command: str, timeout_sec: int = 600) -> list[dict[str, Any]]:
   if timed:
     status += f" (check for partial output at {path})"
   return text(status + "\n" + output[:SHELL_PREVIEW])
+
+
+def shell_page(body: str, size: int | None, path: str, lost: bool = False) -> str:
+  """A command's output, or its start and the call for the rest (plain3).
+
+  Args:
+    body: The start of the output, at least `SHELL_PREVIEW` characters of it.
+    size: Bytes of the whole output, saved at `path`; None when it was not saved.
+    path: The saved output.
+    lost: Whether the evaluator already dropped a part of `body`.
+  """
+  if size is None:
+    if not lost and len(body) <= SHELL_PREVIEW:
+      return body
+    return body[: taskbridge.head_end(body, SHELL_PREVIEW)] + taskbridge.shortened(
+        "only the start of the output, and the rest was not kept",
+        "run the command again with its output sent to a file, then read that"
+        " file with read_file")
+  if size <= 4 * SHELL_PREVIEW and len(body) <= SHELL_PREVIEW:
+    return body
+  shown = body[: taskbridge.head_end(body, SHELL_PREVIEW)]
+  if size > MAX_READ:
+    call = taskbridge.next_call(
+        "shell", command=f"tail -c +{len(shown.encode()) + 1} {path} | head -c 7500")
+  else:
+    call = taskbridge.rest_of(shown, path)
+  what = (f"the first {len(shown):,} characters (lines"
+          f" 1-{len(shown.splitlines()):,}) of {size:,} bytes of output, saved at {path}")
+  if size > SHELL_CAP_KB * 1024:
+    what += f", which keeps only the first {SHELL_CAP_KB // 1024} MB"
+  return shown + taskbridge.shortened(what, call)
 
 
 def image_problem(data: bytes, mime: str) -> str | None:
@@ -541,40 +623,9 @@ def read_file(
   """
   path = resolve(path)
   data = read_bytes(path)
-  mime = next(
-      (m for magic, m in IMAGE_MAGIC.items() if data.startswith(magic)), None
-  )
-  if mime and (mime != "image/webp" or data[8:12] == b"WEBP"):
-    if len(data) > MAX_IMAGE:
-      return text(
-          f"{path} is a {len(data)}-byte image, too large to view; downscale it"
-          " first"
-      )
-    with _image_lock:
-      problem = image_problem(data, mime)
-      if problem and "64 MiB" in problem:
-        return text(f"{path}: {problem}.")
-      if problem:
-        # a malformed image makes the model service reject the whole
-        # conversation, so it is never sent
-        return text(
-            f"{path} is not a valid {mime} image ({problem}); it was not shown."
-            " Re-save it with PIL or matplotlib (or another standard tool) and"
-            " read it again, or check its content in code."
-        )
-      return [
-          {
-              "type": "image",
-              "data": base64.b64encode(data).decode(),
-              "mimeType": mime,
-          },
-          {"type": "text", "text": f"{path} ({mime}, {len(data)} bytes)"},
-      ]
-  if b"\x00" in data[:8192]:
-    return text(
-        f"{path} is a binary file of {len(data)} bytes; inspect or convert it"
-        " with shell commands"
-    )
+  other = not_text(path, data)
+  if other:
+    return other
   lines = data.decode("utf-8", "replace").splitlines()
   start = taskbridge.positive_int(offset, 1)
   if not lines:
@@ -620,6 +671,120 @@ def read_file(
       f"{cont}]"
   )
   return text(formatted[0][:MAX_TEXT] + note)
+
+
+def not_text(path: str, data: bytes) -> list[dict[str, Any]] | None:
+  """What read_file returns for an image or a binary file; None for a text file."""
+  mime = next(
+      (m for magic, m in IMAGE_MAGIC.items() if data.startswith(magic)), None
+  )
+  if mime and (mime != "image/webp" or data[8:12] == b"WEBP"):
+    if len(data) > MAX_IMAGE:
+      return text(
+          f"{path} is a {len(data)}-byte image, too large to view; downscale it"
+          " first"
+      )
+    with _image_lock:
+      problem = image_problem(data, mime)
+      if problem and "64 MiB" in problem:
+        return text(f"{path}: {problem}.")
+      if problem:
+        # a malformed image makes the model service reject the whole
+        # conversation, so it is never sent
+        return text(
+            f"{path} is not a valid {mime} image ({problem}); it was not shown."
+            " Re-save it with PIL or matplotlib (or another standard tool) and"
+            " read it again, or check its content in code."
+        )
+      return [
+          {
+              "type": "image",
+              "data": base64.b64encode(data).decode(),
+              "mimeType": mime,
+          },
+          {"type": "text", "text": f"{path} ({mime}, {len(data)} bytes)"},
+      ]
+  if b"\x00" in data[:8192]:
+    return text(
+        f"{path} is a binary file of {len(data)} bytes; inspect or convert it"
+        " with shell commands"
+    )
+  return None
+
+
+def seen(path: str, **fields: Any) -> None:
+  """Tells the harness which part of a file was shown; never fails a read."""
+  try:
+    relay("tools/seen", path=path, **fields)
+  except Exception:  # pylint: disable=broad-exception-caught
+    pass
+
+
+def read_file_paged(
+    path: str, offset: int = 1, limit: int = 2000, start_char: int = 1
+) -> list[dict[str, Any]]:
+  """read_file in the plain3 flow: pages below the evaluator's own cut.
+
+  Args:
+    path: Path to the file inside the task container.
+    offset: 1-based starting line number for text files.
+    limit: Maximum number of lines to return for text files.
+    start_char: 1-based first character to return of line `offset`.
+  """
+  path = resolve(path)
+  data = read_bytes(path)
+  other = not_text(path, data)
+  if other:
+    if other[0]["type"] == "image":
+      seen(path, image=True)
+    elif b"\x00" in data[:8192]:
+      seen(path, unreadable="a binary file")
+    return other
+  lines = data.decode("utf-8", "replace").splitlines()
+  total = len(lines)
+  start = taskbridge.positive_int(offset, 1)
+  char = taskbridge.positive_int(start_char, 1)
+  if not lines:
+    seen(path, start=1, end=0, total=0)
+    return text(f"{path} is empty")
+  if start <= total and char > max(1, len(lines[start - 1])):
+    start, char = start + 1, 1  # that line was already shown to its end
+  if start > total:
+    return text(f"{path} has {total} line{'' if total == 1 else 's'}; offset"
+                f" {start} is past the end")
+  room = min(MAX_TEXT, taskbridge.PAGE_TEXT) - 400 - len(path)
+  last = min(total, start - 1 + taskbridge.positive_int(limit, 2000))
+  out, used, end, cut = [], 0, start - 1, 0
+  for n in range(start, last + 1):
+    skip = char - 1 if n == start else 0
+    line = f"{n:6d}\t{lines[n - 1][skip:]}"
+    if used + len(line) + 1 > room:
+      if used < room // 2:  # a very long line: show its beginning
+        line = line[: room - used]
+        cut = skip + len(line) - len(f"{n:6d}\t")
+        out.append(line)
+      break
+    out.append(line)
+    used += len(line) + 1
+    end = n
+  if end >= start:
+    seen(path, start=start, end=end, total=total)
+  body = "\n".join(out)
+  if end == total:
+    return text(body + (f"\n[lines {start}-{total} of {total}: the end of the file]"
+                        if start > 1 or char > 1 else ""))
+  size = sum(map(len, lines))
+  what = [f"lines {start}-{end} of {total}"] if end >= start else []
+  if cut:
+    first = char if end < start else 1
+    what.append(f"characters {first:,}-{cut:,} of {len(lines[end]):,} of line"
+                f" {end + 1} (of {total})")
+    call = dict(offset=end + 1, start_char=cut + 1)
+  else:
+    call = dict(offset=end + 1)
+  return text(body + taskbridge.shortened(
+      " and ".join(what) + f"; the file has {size:,} characters",
+      taskbridge.next_call("read_file", path=path, **call)))
 
 
 def write_file(path: str, content: str) -> list[dict[str, Any]]:
@@ -686,6 +851,18 @@ def read_document(
   return text(r.get("text") or "")
 
 
+def read_document_paged(
+    path: str, pages: str | None = None, rows: str | None = None,
+    formulas: bool = False, offset: int = 1
+) -> list[dict[str, Any]]:
+  """read_document in the plain3 flow (documents.render_paged)."""
+  r = relay("tools/read", path=path, pages=pages, rows=rows, formulas=formulas,
+            offset=offset)
+  if not r.get("ok"):
+    raise ValueError(r.get("error") or f"could not read {path}")
+  return text(r.get("text") or "")
+
+
 def view(
     path: str, page: int = 1, region: str | None = None
 ) -> list[dict[str, Any]]:
@@ -707,6 +884,12 @@ HANDLERS = {
 }
 
 
+PAGED_HANDLERS = {
+    "read_file": read_file_paged,
+    "read_document": read_document_paged,
+}
+
+
 class _RelayMCPClient:
   """Synchronous Streamable-HTTP MCP client talking to an indirect server via Relay."""
 
@@ -715,6 +898,7 @@ class _RelayMCPClient:
     self.headers = {
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",
+        **({taskbridge.RAW_HEADER: "1"} if PAGED else {}),
     }
     self._ids = itertools.count(1)
     self._lock = threading.Lock()
@@ -848,6 +1032,23 @@ def _get_mcp_client(server: str) -> _RelayMCPClient:
     return client
 
 
+def keep_text(whole: str) -> str | None:
+  """Saves a long result in the container; returns its path, or None."""
+  path = f"{taskbridge.APP_OUT_DIR}/out_{_run_id}_{next(_outputs)}.txt"
+  try:
+    write_bytes(path, whole.encode("utf-8", "replace"))
+  except Exception:  # pylint: disable=broad-exception-caught
+    return None
+  return path
+
+
+def kept_page(whole: str) -> str:
+  """A long text's first page, with the call for the rest (plain3)."""
+  if len(whole) <= taskbridge.PAGE_TEXT:
+    return whole
+  return taskbridge.first_page(whole, keep_text(whole))
+
+
 def app_tools(
     server: str, filter: str = "", name: str = ""
 ) -> list[dict[str, Any]]:
@@ -916,27 +1117,7 @@ def safe_image(block: Any) -> Any:
           "text": f"[an image from the tool was not shown: {problem}]"}
 
 
-def structured_text(result: dict[str, Any]) -> str:
-  """A tool's structured result as text, or "" when its text already has it."""
-  data = result.get("structuredContent")
-  if not data:
-    return ""
-  # Servers wrap a plain value as {"result": value}.
-  same = [data]
-  if isinstance(data, dict) and list(data) == ["result"]:
-    same.append(data["result"])
-  for block in result.get("content") or []:
-    shown = block.get("text") if isinstance(block, dict) else None
-    if not isinstance(shown, str):
-      continue
-    if shown in same:
-      return ""
-    try:
-      if json.loads(shown) in same:
-        return ""
-    except ValueError:
-      pass
-  return "structured result: " + json.dumps(data, ensure_ascii=False)
+structured_text = taskbridge.structured_text
 
 
 def app_call(
@@ -948,6 +1129,13 @@ def app_call(
   if not isinstance(arguments, dict):
     raise ValueError("arguments must be a JSON object")
   res = _get_mcp_client(server).call_tool(tool, arguments)
+  if PAGED:
+    if not isinstance(res.get("content"), list):
+      return {"content": text(kept_page(json.dumps(res))),
+              "isError": bool(res.get("isError", False))}
+    res, _ = taskbridge.page_mcp_result(res, keep_text, structured=True)
+    return {"content": [safe_image(b) for b in res["content"]],
+            "isError": bool(res.get("isError", False))}
   clipped, _ = taskbridge.truncate_mcp_result(res or {}, MAX_TEXT)
   content = clipped.get("content")
   if not isinstance(content, list):
@@ -987,7 +1175,7 @@ def call(rid: Any, params: dict[str, Any]) -> None:
   """
   name, args = params.get("name"), params.get("arguments") or {}
   try:
-    handler = HANDLERS.get(name)
+    handler = (PAGED and PAGED_HANDLERS.get(name)) or HANDLERS.get(name)
     if handler is None and INDIRECT_SERVERS:
       handler = APP_HANDLERS.get(name)
     if handler is None:

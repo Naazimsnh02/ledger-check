@@ -54,6 +54,7 @@ import claude_cli
 import documents
 import flow
 import gate
+import sources
 import taskbridge
 import views
 
@@ -391,6 +392,10 @@ class Stream:
     self.tail = collections.deque()
     self.size = 0
     self.result = False
+    # Compactions of the conversation: trigger, tokens before and after. agy: a
+    # NO-OP, always empty. No event for it is known in agy's stream (its events
+    # here are init, step_update and result), so none is guessed at.
+    self.compactions: list[dict[str, Any]] = []
     self.run = dict(thread=thread, conversation=None, response=None, status=None,
                     error=None, usage={}, tools=collections.Counter(), texts=[],
                     answered=False, ended_on_error=True)
@@ -494,6 +499,21 @@ class ClaudeStream(Stream):
             "output_tokens": n["output_tokens"],
             "cache_read_tokens": n["cache_read_input_tokens"]}
 
+  @staticmethod
+  def compaction(event: dict[str, Any]) -> dict[str, Any]:
+    """Reads a `compact_boundary` event.
+
+    The stream has `compact_metadata` with `pre_tokens` and `post_tokens`; the
+    CLI's own session file has the same as `compactMetadata`, `preTokens`.
+    """
+    data = event.get("compact_metadata") or event.get("compactMetadata")
+    data = data if isinstance(data, dict) else {}
+    count = lambda *names: next(
+        (data[n] for n in names if isinstance(data.get(n), int)), None)
+    return {"trigger": str(data.get("trigger") or "unknown")[:40],
+            "before": count("pre_tokens", "preTokens"),
+            "after": count("post_tokens", "postTokens")}
+
   async def feed(self, line: bytes):
     event = self.read(line)
     if event is None or event.get("parent_tool_use_id"):
@@ -513,6 +533,8 @@ class ClaudeStream(Stream):
       if down:
         await self.session.log(redact("claude: MCP server not connected: "
                                       + "; ".join(down))[:1000])
+    elif kind == "system" and event.get("subtype") == "compact_boundary":
+      self.compactions.append(self.compaction(event))
     elif kind == "system" and event.get("subtype") == "api_retry":
       await self.session.log(
           f"claude: API retry {event.get('attempt')} of {event.get('max_retries')}"
@@ -895,6 +917,7 @@ async def configure(
   bridge_env: dict[str, str] = {
       "TASK_RELAY_URL": relay.url,
       "TASK_WORKDIR": session.workdir,
+      **({"TASK_PAGED": "1"} if flow.flow_mode() == "plain3" else {}),
       **(
           {
               "TASK_INDIRECT_SERVERS": json.dumps(
@@ -1052,9 +1075,14 @@ async def solve(session: taskbridge.Session) -> str:
   tools = collections.Counter()
   used = 0
   checks = gate.Gate(session)
-  routes = {**documents.routes(checks), **views.routes(checks)}
+  compactions = 0  # of the main conversation (plain3)
+  paged = flow.flow_mode() == "plain3"
+  reads = sources.Reads(session, checks, flow.WORK_DIR) if paged else None
+  routes = {**documents.routes(checks, reads), **views.routes(checks, reads),
+            **(reads.routes() if reads else {})}
   async with work_home() as home:
     async with gate.GateRelay(session, checks, routes) as relay:
+      relay.paged = paged
       await configure(session, relay, home)
       conversations: dict[str, str | None] = {}
 
@@ -1072,7 +1100,7 @@ async def solve(session: taskbridge.Session) -> str:
             another name starts a fresh one.
           budget_sec: agy is stopped once the turn has run this long.
         """
-        nonlocal count, used, exhausted
+        nonlocal count, used, exhausted, compactions
         if exhausted:
           await session.log(f"{name}: turn not started, quota exhausted: {exhausted}")
           if not session.final_message:
@@ -1136,6 +1164,14 @@ async def solve(session: taskbridge.Session) -> str:
           tools.update(run["tools"])
           await session.log(run_line(index, run, name) + f" exit={done.code}"
                             + (f" stderr={run['stderr']}" if run["stderr"] else ""))
+          if paged and is_main(thread):
+            for event in stream.compactions:
+              compactions += 1
+              tokens = lambda n: "unknown" if n is None else f"{n:,}"
+              await session.log(
+                  f"compaction: number {compactions}, in run {index}, trigger"
+                  f" {event['trigger']}, tokens {tokens(event['before'])} before,"
+                  f" {tokens(event['after'])} after")
           if stream.tail:
             await asyncio.to_thread(keep_stream, b"".join(stream.tail), index, thread)
           usage = run["usage"]
@@ -1215,7 +1251,8 @@ async def solve(session: taskbridge.Session) -> str:
           await asyncio.sleep(wait)
           prompt = RESUME
 
-      await flow.Flow(session, checks, turn, lambda: used, lambda: exhausted).run()
+      await flow.Flow(session, checks, turn, lambda: used, lambda: exhausted,
+                      reads, lambda: compactions).run()
   await session.log(f"{name}: {count} run(s), tools {dict(tools)}")
   return session.final_message or NO_ANSWER
 

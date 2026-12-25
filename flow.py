@@ -24,6 +24,10 @@ there and open (at most two returns), without contract, record and challenge.
 the file check, one turn in the same conversation in which the agent settles its
 own open points and checks the saved files against the brief. A file that this
 turn loses or breaks is put back. `PLE_REVIEW=0` leaves the turn out.
+`PLE_FLOW=plain3` is plain2 with `stages.PLAIN3_RULES` (a record file kept on disk), tool
+results that say what was cut, a list of unread source files (sources.py) and a check
+against the record in the review, and a turn that has the agent reread the record after
+the engine compacted the conversation.
 
 Everything here is general: no task is named, and no grader or reference
 answer is ever read.
@@ -47,6 +51,7 @@ import tarfile
 from typing import Any, Awaitable, Callable
 
 import clauses
+import sources
 import stages
 
 # An absolute path, or a relative one with at least one folder
@@ -257,6 +262,10 @@ PLAIN_SHARE = 0.9
 PLAIN2_SHARE = 0.8
 # A review needs one turn's time and must leave another for a file return.
 MIN_REVIEW_SEC = 2 * MIN_TURN_SEC
+# plain3: the agent's record, the task's text, and at most this many turns that
+# follow a compaction, each with this share of the time left.
+RECORD_FILE, BRIEF_FILE = WORK_DIR + "/record.csv", WORK_DIR + "/brief.md"
+MAX_COMPACT_TURNS, COMPACT_SHARE = 2, 0.5
 # Searching for a file given by name only: the likely folders, then the disk.
 FIND_LIKELY_SEC, FIND_DISK_SEC = 40, 60
 LIKELY_ROOTS = ("/app", "/workspace", "/output", "/outputs", "/filesystem", "/data",
@@ -272,16 +281,19 @@ RECORD = ("checks.csv", "search.csv", "decisions.csv", "compare.csv")
 
 def flow_mode() -> str:
   mode = os.environ.get("PLE_FLOW") or "v2"
-  if mode not in ("v2", "plain", "plain2"):
-    raise ValueError(f"PLE_FLOW must be v2, plain or plain2, not {mode!r}")
+  if mode not in ("v2", "plain", "plain2", "plain3"):
+    raise ValueError(f"PLE_FLOW must be v2, plain, plain2 or plain3, not {mode!r}")
   return mode
 
 
 def draft_prompt(instruction: str) -> str:
   """The task with the general rules, for a conversation that starts (over)."""
   rules = stages.COMMON
-  if flow_mode() == "plain2":
+  mode = flow_mode()
+  if mode in ("plain2", "plain3"):
     rules += "\n" + stages.PLAIN2_RULES
+  if mode == "plain3":
+    rules += "\n" + stages.PLAIN3_RULES.format(record=RECORD_FILE, brief=BRIEF_FILE)
   return f"{instruction}\n\n---\nThroughout:\n{rules}"
 
 
@@ -308,6 +320,8 @@ class Flow:
       turn: Callable[..., Awaitable[None]],
       tokens: Callable[[], int] = lambda: 0,
       exhausted: Callable[[], str] = lambda: "",
+      reads: Any = None,
+      compactions: Callable[[], int] = lambda: 0,
   ):
     self.session, self.gate, self.turn = session, gate, turn
     self.tokens = tokens
@@ -315,7 +329,14 @@ class Flow:
     self.exhausted = exhausted
     mode = flow_mode()
     self.plain = mode != "v2"
-    self.reviewed = mode == "plain2" and os.environ.get("PLE_REVIEW") != "0"
+    self.reviewed = (mode in ("plain2", "plain3")
+                     and os.environ.get("PLE_REVIEW") != "0")
+    # plain3: what the agent was shown, and how often the engine compacted its
+    # conversation so far.
+    self.recorded = mode == "plain3"
+    self.reads = (reads or sources.Reads(session, gate, WORK_DIR)) if self.recorded else None
+    self.compactions = compactions
+    self.compactions_met = self.compact_turns = 0
     self.deliverables = deliverable_paths(
         session.instruction, session.workdir or ""
     )
@@ -351,8 +372,15 @@ class Flow:
     if self.load_dir:
       await self.load_draft()
     elif self.plain:
+      if self.recorded:
+        await self.guarded("sources", self.prepare())
       await self.turn(draft_prompt(session.instruction),
                       budget_sec=self.share(PLAIN2_SHARE if self.reviewed else PLAIN_SHARE))
+      if self.recorded:
+        await self.guarded("record", self.record("after the work"))
+        # with little time left the review, which checks the record too, goes first
+        need = 2 * MIN_REVIEW_SEC if self.reviewed else MIN_REVIEW_SEC
+        await self.guarded("compaction", self.after_compaction(need, guard=True))
       if self.reviewed:
         await self.guarded("review", self.review())
       await self.work_rounds()
@@ -530,8 +558,96 @@ class Flow:
           stages.return_prompt(problems, notices) if problems else
           stages.return_prompt(["no failure, but see below"], notices),
           budget_sec=self.share(CLOSE_SHARE))
+      await self.guarded("compaction", self.after_compaction(guard=True))
 
-  # The finish review (plain2).
+  # The record, the unread sources and compactions (plain3).
+
+  async def prepare(self) -> None:
+    """Saves the task's text and notes which source files there are."""
+    await self.session.write_file(BRIEF_FILE, self.session.instruction.encode())
+    await self.reads.start([*self.deliverables, *([self.folder] if self.folder else [])])
+
+  async def record(self, when: str) -> bool:
+    """Logs what the record file holds; true when it is too thin to use."""
+    data, _ = await self.gate.fetch(RECORD_FILE)
+    state, thin = stages.record_state(data)
+    await self.session.log(f"record: {when}, {RECORD_FILE} {state}")
+    return thin
+
+  async def after_compaction(self, need: float = MIN_REVIEW_SEC,
+                             guard: bool = False) -> None:
+    """Has the agent reread its record when the last turn was compacted.
+
+    The engine reads one prompt per run, so nothing can be said to it while it
+    works; this is the first moment at which the harness can speak.
+
+    Args:
+      need: Seconds that must be left for a turn to start.
+      guard: Puts back a file that this turn loses or breaks. The review has its
+        own guard around both turns.
+    """
+    log = self.session.log
+    while self.recorded and self.compactions() > self.compactions_met:
+      if self.compact_turns >= MAX_COMPACT_TURNS:
+        why = f"{MAX_COMPACT_TURNS} such turns were already sent"
+      else:
+        why = "the quota is used up" if self.exhausted() else self.may_start(need)
+      new, self.compactions_met = (
+          self.compactions() - self.compactions_met, self.compactions())
+      if why:
+        await log(f"compaction: {new} in the last turn, no reread turn sent, {why}")
+        return
+      self.compact_turns += 1
+      thin = await self.record("after a compaction")
+      await log(f"compaction: {new} in the last turn, sending reread turn"
+                f" {self.compact_turns} of at most {MAX_COMPACT_TURNS}")
+      budget = self.share(COMPACT_SHARE)
+      step = self.turn(stages.compacted_prompt(
+          self.session.instruction, WORK_DIR, RECORD_FILE, thin,
+          budget and int(budget // 60)), budget_sec=budget)
+      if guard:
+        await self.guarded_files("compaction", step)
+      else:
+        await step
+
+  async def review_parts(self) -> dict[str, str]:
+    """The steps that plain3 adds to the review prompt."""
+    unread = None
+    try:
+      unread = await self.reads.unread()
+      await self.reads.save(now=True)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      if type(exc).__name__ == "Cancelled":
+        raise
+      await self.session.log(f"sources: the gaps are not known ({exc})"[:300])
+    if unread is None:
+      await self.session.log("sources: not listed, the agent is asked to")
+    else:
+      await self.session.log(
+          f"sources: {len(unread['gaps'])} of {unread['tracked']} file(s) not shown in"
+          f" full, {len(unread['unreadable'])} not readable with these tools")
+      for path, what in unread["gaps"][: sources.MAX_LISTED]:
+        await self.session.log(f"sources: {path}: {what}"[:300])
+    thin = await self.record("before the review")
+    return {"sources": stages.sources_step(WORK_DIR, unread, sources.MAX_LISTED),
+            "record": stages.record_step(RECORD_FILE, thin), "brief": BRIEF_FILE}
+
+  async def guarded_files(self, name: str, step: Awaitable[Any]) -> None:
+    """Runs a turn on finished files and puts back any that it loses or breaks."""
+    try:
+      await self.file_problems()  # finds the files when only a folder or name is given
+      before = await self.states(self.deliverables)
+      there = [p for p, state in before.items() if state != "missing"]
+      if there:
+        await self.keep(name, there)
+    except BaseException:
+      step.close()  # never started
+      raise
+    message = self.session.final_message or ""
+    await self.guarded(name, step)
+    await self.put_back(name, before, there, message)
+
+  # The finish review (plain2, plain3).
 
   async def states(self, paths: list[str]) -> dict[str, str]:
     """Each file's state: open, missing, unknown (not checked), or why it fails."""
@@ -568,26 +684,37 @@ class Flow:
       await self.keep("review", there)
     stamp, message = await self.stamp(), self.session.final_message or ""
     await log(f"review: started, {len(there)} file(s) kept, {len(problems)} problem(s) passed on")
+    more = await self.review_parts() if self.recorded else {}
     budget = self.share(CLOSE_SHARE)
     await self.guarded("review", self.turn(
-        stages.review_prompt(WORK_DIR, problems[:20], budget and int(budget // 60)),
+        stages.review_prompt(WORK_DIR, problems[:20], budget and int(budget // 60), **more),
         budget_sec=budget))
     if self.exhausted():
       await log("review: cut short, the quota is used up")
-    after, back = await self.states(there), []
-    for path, state in after.items():
-      if state == "unknown":
-        await log(f"review: {path} could not be checked, left as it is"[:300])
-      elif state == "missing" or state != "open" and before[path] == "open":
-        await log(f"review: {path} was lost or broken ({state}); putting it back"[:300])
-        back.append(path)
-    if back:
-      await self.restore("review", back)
-      if len(back) == len(there) and message:
-        self.session.final_message = message  # it describes these files
+    if self.recorded:
+      await self.guarded("compaction", self.after_compaction())
+      await self.guarded("record", self.record("after the review"))
+    back = await self.put_back("review", before, there, message)
     changed = await self.stamp() != stamp
     await log(f"review: done, files {'changed' if changed else 'unchanged'},"
               f" {len(back)} put back")
+
+  async def put_back(self, name: str, before: dict[str, str], there: list[str],
+                     message: str) -> list[str]:
+    """Restores the files kept as `name` that are now lost or broken."""
+    log = self.session.log
+    after, back = await self.states(there), []
+    for path, state in after.items():
+      if state == "unknown":
+        await log(f"{name}: {path} could not be checked, left as it is"[:300])
+      elif state == "missing" or state != "open" and before[path] == "open":
+        await log(f"{name}: {path} was lost or broken ({state}); putting it back"[:300])
+        back.append(path)
+    if back:
+      await self.restore(name, back)
+      if len(back) == len(there) and message:
+        self.session.final_message = message  # it describes these files
+    return back
 
   # 4-6. Challenge, close and accept.
 

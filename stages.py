@@ -327,6 +327,28 @@ PLAIN2_RULES = """\
   because it applies, replace it, or delete it. Leave no placeholder or guidance text.
 - Answer each thing asked with a specific value, name or verdict, not with a summary."""
 
+# Added to PLAIN2_RULES in the plain3 flow.
+PLAIN3_RULES = """\
+- When a tool result ends with a line that says it was SHORTENED, fetch the rest with the
+  call it gives before you rely on that source.
+- Never convert or reformat a source document in a way that drops its notes, comments or
+  footnotes. Read the original.
+- Keep one record file from the start: {record}, a CSV with the columns kind, text, source,
+  applies_to, basis, status. Write it with a script, so that commas and quotes stay
+  intact, and add each row as soon as it arises:
+  - requirement: text is the clause wording copied exactly, source its document and clause,
+    applies_to the items it covers, or ALL; status open or met.
+  - decision: text is what you chose, basis the alternative you rejected and why.
+  - number: text is the quantity and its value, basis either "required by the brief" or
+    "my own choice". A margin, tolerance or limit you set yourself is your own choice.
+  - doubt: text is the question, status open or settled, basis what settled it.
+- Reread the whole record file, the rows for ALL items included, before each major section
+  of the work.
+- A long conversation may be compacted: earlier messages are replaced by a summary, which
+  can drop a rule, change its wording or turn a doubt into a decision. Whenever you find
+  yourself working from such a summary, first reread the whole of {record} and the task,
+  which is saved in {brief}, before you go on."""
+
 CALCULATION = """\
 Work in this order and keep the record files in {work}/ as you go.
 
@@ -415,16 +437,22 @@ settings and set points included. {index}
 Stop when the file is saved."""
 
 
-def review_prompt(work: str, problems: list[str], minutes: int | None) -> str:
-  """The finish review of the plain2 flow, sent to the conversation that did the work."""
+def review_prompt(work: str, problems: list[str], minutes: int | None,
+                  sources: str = "", record: str = "",
+                  brief: str = "") -> str:
+  """The finish review of the plain2 flow, sent to the conversation that did the work.
+
+  The plain3 flow adds `sources` (step 0), `record` (step 3) and `brief`, the saved
+  text of the task, which a compacted conversation no longer starts with.
+  """
   found = ("\n\nThe harness opened the output files and found these problems; fix them as"
            " well:\n" + "\n".join(f"- {p}" for p in problems)) if problems else ""
   clock = f" You have about {minutes} minutes for this." if minutes else ""
   return f"""\
 Before this job is closed, review it once against the brief as a strict checker would.{clock}
-Read the task again from the start of this conversation, then do these steps in order.
+Read the task again{f", in {brief}" if brief else " from the start of this conversation"}, then do these steps in order.
 
-1. Open points. Go through your notes, your scripts' output, the saved files and your last
+{sources}1. Open points. Go through your notes, your scripts' output, the saved files and your last
    message, and list every doubt, assumption, risk, caveat, provisional value and "if" you
    wrote in any of them. For each one do the first of these that is possible:
    a. settle it: read the governing source or compute it, and correct whatever depends on it;
@@ -438,7 +466,7 @@ Read the task again from the start of this conversation, then do these steps in 
    one row for each requirement and item, no blank results. Take each result from the saved
    files, reopened, with a script wherever a script can test it. Test the exact wording of the
    brief, with no exemption, tolerance or skip that it does not state.
-3. Fixes. Correct every failure in the deliverable itself, then test the affected rows again.
+{record}{4 if record else 3}. Fixes. Correct every failure in the deliverable itself, then test the affected rows again.
    If you cannot tell whether a row passes, settle it as in step 1.
 
 Protect what is already saved. Never replace a complete, valid file with an incomplete one:
@@ -448,6 +476,109 @@ The review table is your working record and not a deliverable.{found}
 
 End with the complete final answer to the task, in the form the task asks for, as if the
 earlier one had not been sent. Do not describe this review in it."""
+
+
+def sources_step(work: str, unread: dict | None, most: int) -> str:
+  """Step 0 of the plain3 review: source files that were not shown in full."""
+  note = ("Only what the read_file, read_document and view tools returned is counted. What"
+          " you read with shell commands such as cat, grep or a script is not tracked.")
+  if unread is None:
+    return ("0. Unread sources. The harness could not list the source files. List them"
+            " yourself, and read every one, or part of one, that you have not read in full."
+            f" {note}\n")
+  if unread["cut"]:
+    note += (f" There are more source files than the {unread['tracked']:,} tracked; look"
+             " through the rest yourself.")
+  cannot = unread["unreadable"]
+  if cannot:
+    note += (" Not readable with these tools: " + ", ".join(cannot[:most])
+             + (f" and {len(cannot) - most} more" if len(cannot) > most else "") + ".")
+  gaps = unread["gaps"]
+  if not gaps:
+    return (f"0. Unread sources. The {unread['tracked']:,} source files on record were all"
+            f" shown to you in full, or cannot be read with these tools. {note}\n")
+  listed = "\n".join(f"   - {path}: {what}" for path, what in gaps[:most])
+  if len(gaps) > most:
+    listed += f"\n   - and {len(gaps) - most} more files with smaller gaps"
+  return f"""\
+0. Unread sources. These source files, or parts of them, were never shown to you:
+{listed}
+   {note}
+   Read each one now, in the original and to the end, and carry what it changes into the
+   work. Where one does not apply, or you did read all of it with shell commands, say so in
+   {work}/review.csv: one row with its path as source, result NOT APPLICABLE or READ, and
+   the reason as basis.
+"""
+
+
+def record_state(data: bytes | None) -> tuple[str, bool]:
+  """What the record file of the plain3 flow holds, and whether it is too thin to use."""
+  if not data or not data.strip():
+    return "missing", True
+  try:
+    rows = table(data)
+  except csv.Error:
+    rows = []
+  if not rows or "kind" not in rows[0]:
+    lines = len(data.splitlines())
+    return f"{len(data):,} bytes, {lines} lines, rows not readable", len(data) < 300
+  kinds = [r["kind"].lower() for r in rows]
+  has = lambda kind, column, word: sum(
+      r["kind"].lower().startswith(kind) and word in r.get(column, "").lower() for r in rows)
+  count = ", ".join(f"{sum(k.startswith(kind) for k in kinds)} {kind}"
+                    for kind in ("requirement", "decision", "number", "doubt"))
+  return (f"{len(data):,} bytes, {len(rows)} rows ({count};"
+          f" {has('doubt', 'status', 'open')} doubts open,"
+          f" {has('number', 'basis', 'own choice')} numbers of its own choice)",
+          len(rows) < 5 or not any(k.startswith("requirement") for k in kinds))
+
+
+def record_step(record: str, thin: bool) -> str:
+  """The step of the plain3 review that compares the files with the record."""
+  first = (" The harness found this file missing or nearly empty. First rebuild it from the"
+           " brief and the sources, not from memory: every requirement in its exact words,"
+           " every decision, every number you chose and every doubt." if thin else "")
+  return f"""\
+3. Record.{first} Read the whole of {record} and compare the delivered files with it row
+   by row, the rows for ALL items included. Test each row on the saved files:
+   - requirement: the files satisfy it as it is worded, for every item it covers;
+   - number of "my own choice": it is not presented as required, and it is not in a
+     headline figure unless the brief calls for it;
+   - doubt still open: settle it, or state it in the deliverable;
+   - decision: the files follow it, and its reason still holds.
+   Add any requirement from step 2 that the record lacks.
+"""
+
+
+def compacted_prompt(instruction: str, work: str, record: str, thin: bool,
+                     minutes: int | None) -> str:
+  """Sent after a turn in which the engine compacted the conversation (plain3)."""
+  clock = f" You have about {minutes} minutes for this." if minutes else ""
+  missing = (" It is missing or nearly empty: rebuild it first from the task and the"
+             " sources, not from the summary." if thin else "")
+  return f"""\
+The conversation was compacted while you worked: earlier messages were replaced by a
+summary. A summary can drop a rule, change its wording or turn a doubt into a decision, so
+do not finish on its word alone.{clock} Do these steps in order.
+
+1. Reread the whole record file, {record}, to its last row.{missing}
+2. Reread the task, repeated in full below, and the brief or other governing documents it
+   points to.
+3. Compare the record with what is saved, row by row. Where the summary and the record or a
+   source differ, the source decides. Correct what does not match, and add to the record
+   any requirement that it lacks.
+4. Finish any work that is still open, including checks you had planned.
+
+Protect what is already saved. Never replace a complete, valid file with an incomplete one:
+write the new version beside it under {work}/, open and check it, then move it into place. Do
+not delete or rename an output file. If nothing needs changing, leave the files as they are.
+
+End with the complete final answer to the task, in the form the task asks for, as if the
+earlier one had not been sent. Do not describe this check in it.
+
+The task, unchanged:
+
+{instruction}"""
 
 
 def contract_prompt(instruction: str, work: str, index: str) -> str:
