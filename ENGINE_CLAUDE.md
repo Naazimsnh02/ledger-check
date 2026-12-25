@@ -9,9 +9,10 @@ engine and `submission.yaml` is not touched.
 | Variable | Default | Meaning |
 |---|---|---|
 | `PLE_ENGINE` | `agy` | `agy` or `claude`; any other value is refused |
-| `PLE_FLOW` | `v2` | `v2` (all stages), `plain` (one work turn, then the file check with at most 2 returns), `plain2` (`plain` with extra working rules and one finish review before the file check), `plain3` (`plain2` with the additions below) or `plain4` (`plain3`'s tools and check script with a gate on the agent's record in place of the review, see below); both engines |
+| `PLE_FLOW` | `v2` | `v2` (all stages), `plain` (one work turn, then the file check with at most 2 returns), `plain2` (`plain` with extra working rules and one finish review before the file check), `plain3` (`plain2` with the additions below), `plain4` (`plain3`'s tools and check script with a gate on the agent's record in place of the review, see below) or `plain5` (`plain4` with further rules and checks behind switches, see below); both engines |
 | `PLE_REVIEW` | on | `0` leaves the finish review out of `plain2` and `plain3`. `plain4` has none unless this is `1` |
 | `PLE_MAX_GATE_TURNS` | `2` | `plain4`: most turns sent because the record leaves something unsettled. The second starts only within the budget |
+| `PLE_P5_<NAME>` | on | `plain5`: `0` turns one switch off; the names are in `plain5.py`. An unknown name stops the run. The limits given below for `plain4` hold for `plain5` too |
 | `PLE_REVIEWER` | off | `plain3`: `1` adds a reviewer in a new conversation after the repairs |
 | `PLE_REVIEW2` | off | `plain3`: `1` adds a second finish review when checks still fail after the first |
 | `PLE_MAX_REPAIRS` | `3`, in `plain4` `1` | `plain3`, `plain4`: most turns sent because the agent's check script fails |
@@ -98,6 +99,23 @@ As `plain3`, with these differences:
 - Possible exemptions in the check script are quoted only in a turn that has another reason.
 - A floating-point epsilon of at most 1e-6 in the check script is not quoted as an exemption.
 - Most turns with the defaults: 1 work, 2 reread, 2 gate, 1 repair, 2 file returns.
+
+## `PLE_FLOW=plain5`
+
+As `plain4`, with further rules and checks (`plain5.py`). Each has a switch `PLE_P5_<NAME>`;
+with all of them at `0` the first prompt is that of `plain4`. `stages.P5_NAMES` lists the rule
+blocks and `stages.p5_block(name)` gives one by itself, for a replay turn.
+
+- `SETTLED`: the gate looks up what a settled doubt quotes (`quotes.py`). Words that stand in
+  no opened file, or only in a file that was searched by keyword, block the finish. What code
+  cannot look up is named in the gate turn and the log (`quotes:`) and does not block.
+- `REGRESS`: checks of the earlier script that passed before a change and fail after it go
+  back once, by at most one repair turn above `PLE_MAX_REPAIRS`.
+- `READING`: a keyword search does not count as a read of a source file.
+- `REGISTER`: the tools `register_rows` and `compare_register` (`regtools.py`), given to the
+  bridge by `TASK_REGISTER=1`.
+- `ONFILE` and `TRIGGERS` drop findings of the gate that had no cause in the work.
+- The other switches are rules alone.
 
 ## Command
 

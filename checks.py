@@ -199,6 +199,20 @@ def names(script: bytes | None, line: str) -> bool:
       (script or b"").decode("utf-8", "replace"))
 
 
+def newly_failing(old: Run, new: Run, old_now: Run) -> list[str]:
+  """Checks of an earlier script that passed before a change and fail after it (plain5).
+
+  Checks that the changed script fails too are left out: they are reported as its own.
+
+  Args:
+    old, new, old_now: As for `dropped`.
+  """
+  if not (old.usable and new.usable and old_now.usable):
+    return []
+  known = {label(x) for x in (*old.lines, *new.lines)}
+  return [x for x in old_now.lines if label(x) not in known]
+
+
 def dropped(old: Run, new: Run, old_now: Run | None) -> list[str]:
   """Failing checks that a changed script got rid of instead of passing.
 

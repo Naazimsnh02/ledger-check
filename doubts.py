@@ -12,6 +12,10 @@ its `status` names:
 
 An assumption that a source contradicted must say what was redone. Only the record's
 columns are read; no text of the deliverables or of the agent is searched.
+
+The plain5 flow asks for less where a wording alone caused a finding (`loose`) and where
+nothing had to be taken out for a missing record (`withhold`), and looks up what a settled
+row quotes (quotes.py).
 """
 
 from __future__ import annotations
@@ -43,12 +47,18 @@ _WEAK = re.compile(
     r"|\blikely|\bbelie|\bexperience|\bstandard practice|\bcommon practice|\bplacehold"
     r"|\bto be confirmed|\bto be verified|\bsafe side|\bflagged|\bnoted\b|\bdisclosed|\bcaveat",
     re.I)
-_FILE = re.compile(r"[\w\-)]\.(?:pdf|docx?|xlsx?|xlsm|csv|tsv|md|txt|eml|msg|pptx?|dxf|dwg|png|jpe?g"
+FILE = re.compile(r"[\w\-)]\.(?:pdf|docx?|xlsx?|xlsm|csv|tsv|md|txt|eml|msg|pptx?|dxf|dwg|png|jpe?g"
                    r"|tiff?|json|xml|html?|ifc|py)\b", re.I)
 _QUOTE = re.compile(r"[\"“«][^\"”»]{8,}[\"”»]|(?<!\w)['‘][^'’]{8,}['’](?!\w)")
 _CLAUSE = re.compile(r"§\s*\w|\b(?:(?:clause|section|table|figure|sheet|article|note|page|item)\s+"
                      r"|(?:cl|sec|art|fig|pp?)\.\s*)[A-Z]?\d", re.I)
 _COMPUTED = re.compile(r"\d[^=<>≤≥]*[=<>≤≥]\s*[-+]?\d|[=<>≤≥]\s*[-+]?\d[^=<>≤≥]*\d")
+# plain5: "RFI-017", "A-102", "RFI 79" name a record; "computation: 308 links" is one
+_CODE = re.compile(r"(?<![\w\-])(?:[A-Z]{1,6}-\d{1,5}(?:[.\-]\d+)*|RFI\s*(?:No\.?\s*|#\s*)?\d+)"
+                   r"(?![\w\-])")
+_SAYS_COMPUTED = re.compile(r"\b(?:comput|calculat)\w*\b", re.I)
+_WITHHELD = re.compile(r"\bnot (?:issued|stated|given|used|computed|determined)\b"
+                       r"|\bwithheld\b|^\s*do not\b", re.I)
 
 
 @dataclasses.dataclass
@@ -71,7 +81,20 @@ def empty(value: str | None) -> bool:
 
 def sourced(text: str) -> bool:
   """Whether a cell names a source, quotes one or shows a computation."""
-  return any(p.search(text) for p in (_FILE, _QUOTE, _CLAUSE, _COMPUTED))
+  return any(p.search(text) for p in (FILE, _QUOTE, _CLAUSE, _COMPUTED))
+
+
+def computed(text: str) -> bool:
+  """Whether a cell shows a computation, or says that it is one and gives figures (plain5)."""
+  return bool(_COMPUTED.search(text) or _SAYS_COMPUTED.search(text) and re.search(r"\d", text))
+
+
+def is_settled(row: dict[str, str]) -> bool:
+  """Whether a row is a doubt that matters and that a source is said to settle (plain5)."""
+  status = row.get("status", "")
+  return bool(_DOUBT.search(row.get("kind", "")) and not _NEITHER.match(row.get("touches", ""))
+              and _SETTLED.match(status) and not _ABSENT.match(status)
+              and not _CONFLICT.match(status) and not empty(row.get("settled_by")))
 
 
 def rows_of(data: bytes | None) -> list[dict[str, str]]:
@@ -82,12 +105,14 @@ def rows_of(data: bytes | None) -> list[dict[str, str]]:
     return []
 
 
-def _doubt(row: dict[str, str], used: list[str]) -> str:
+def _doubt(row: dict[str, str], used: list[str], loose: bool = False,
+           withhold: bool = False) -> str:
   """Why a doubt still blocks the finish, or "".
 
   Args:
     row: The doubt.
     used: The numbers in the record that depend on it and are not void.
+    loose, withhold: As for `failures`.
   """
   status, settled_by = row.get("status", ""), row.get("settled_by", "")
   if _NEITHER.match(row.get("touches", "")):
@@ -98,7 +123,7 @@ def _doubt(row: dict[str, str], used: list[str]) -> str:
       lacks.append("`settled_by` does not quote the rule that requires the record")
     if empty(row.get("needed")):
       lacks.append("`needed` does not name the one thing to be produced and by whom")
-    if not row.get("redone"):
+    if not row.get("redone") and not withhold:
       lacks.append("`redone` does not say what was taken out because of it")
     if used:
       lacks.append("numbers that depend on it are still used: " + "; ".join(used[:5])
@@ -113,7 +138,8 @@ def _doubt(row: dict[str, str], used: list[str]) -> str:
   if empty(settled_by):
     return ("called settled, but `settled_by` is empty: it touches "
             + (row.get("touches") or "(not said what)"))
-  if not sourced(settled_by):
+  if not sourced(settled_by) and not (
+      loose and (_CODE.search(settled_by) or computed(settled_by))):
     return (f'"settled" by an assumption ("{settled_by[:120]}"), with no source or computation'
             if _WEAK.search(settled_by) else
             f'"settled" by "{settled_by[:120]}", which names no source and shows no computation')
@@ -129,12 +155,16 @@ def _depends(row: dict[str, str], doubt: dict[str, str]) -> bool:
       or len(on) > 11 and on in text or len(text) > 11 and text in on)
 
 
-def failures(data: bytes | None, ask: bool = True) -> list[Failure]:
+def failures(data: bytes | None, ask: bool = True, loose: bool = False,
+             withhold: bool = False) -> list[Failure]:
   """The rows that block the finish, in the order of the record.
 
   Args:
     data: The record file.
     ask: Whether a record without any doubt is itself a failure: once in a task.
+    loose: Whether a record's number or a declared computation counts as a source, and a
+      number row that says that nothing is issued as void (plain5).
+    withhold: Whether a missing record takes nothing out of the work by itself (plain5).
   """
   rows = rows_of(data)
   if not rows or "kind" not in rows[0]:
@@ -142,13 +172,16 @@ def failures(data: bytes | None, ask: bool = True) -> list[Failure]:
                            " it should have, so no doubt can be checked")] if ask else []
   out, found = [], False
   live = [r for r in rows if not _DOUBT.search(r.get("kind", ""))
-          and not _VOID.match(r.get("status", ""))]
+          and not _VOID.match(r.get("status", ""))
+          and not (loose and _WITHHELD.search(r.get("text", "")))
+          # a number that a file supplies stands without the missing record
+          and not (withhold and FILE.search(r.get("source", "")))]
   for n, row in enumerate(rows, 2):
     kind = row.get("kind", "")
     if _DOUBT.search(kind):
       found = True
       why = _doubt(row, [" ".join(r.get("text", "").split())[:80] for r in live
-                         if _depends(r, row)])
+                         if _depends(r, row)], loose, withhold)
     elif re.search(r"assum", kind, re.I):
       found = True
       contradicted = _CONTRADICTED.search(row.get("status", ""))

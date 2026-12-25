@@ -52,6 +52,8 @@ PAGED = os.environ.get("TASK_PAGED") == "1"
 # Set beside it in the plain4 flow: read results say what a document's text leaves
 # out (dropped.py), and `list_clauses` lists its clauses and rows (register.py).
 WHOLE = os.environ.get("TASK_WHOLE") == "1"
+# Set beside them in the plain5 flow: the tools of regtools.py.
+REGISTER = os.environ.get("TASK_REGISTER") == "1"
 MAX_READ = 10_000_000  # bytes; the evaluator returns no more of one file
 MAX_IMAGE = 5 << 20
 MAX_EXPANDED = 64 << 20
@@ -306,6 +308,42 @@ CLAUSE_TOOL = {
         ["path"],
     ),
 }
+REGISTER_TOOLS = [
+    {
+        "name": "register_rows",
+        "description": (
+            "Write a CSV with one empty register row for each unit that list_clauses finds in a"
+            " document, with its source, clause, place and full text, to be filled in by"
+            " script. Returns the path of the CSV."
+        ),
+        "inputSchema": _schema(
+            {
+                "path": {"type": "string"},
+                "parts": {"type": "string", "description": (
+                    "only these parts, by the ids that list_clauses gives, separated by"
+                    " commas; all of the document without it")},
+            },
+            ["path"],
+        ),
+    },
+    {
+        "name": "compare_register",
+        "description": (
+            "Compare a saved register, schedule or list of requirements with the other files:"
+            " which document names, clauses, ids and figures with a unit they hold and it does"
+            " not, and which stand in it alone. Reports differences of text and changes"
+            " nothing."
+        ),
+        "inputSchema": _schema(
+            {
+                "path": {"type": "string", "description": "the register"},
+                "files": {"type": "array", "items": {"type": "string"}, "description": (
+                    "the files whose facts belong in it; without it, the other files asked for")},
+            },
+            ["path"],
+        ),
+    },
+]
 MARKER_NOTE = (
     " A result that was shortened ends with a [SHORTENED: ...] line that gives the"
     " exact call for the next part."
@@ -353,7 +391,8 @@ def whole_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def available_tools() -> list[dict[str, Any]]:
   """Returns the MCP tools exposed by this bridge server."""
   tools = TOOLS + APP_TOOLS if INDIRECT_SERVERS else TOOLS
-  return whole_tools(paged_tools(tools)) if WHOLE else paged_tools(tools) if PAGED else tools
+  tools = whole_tools(paged_tools(tools)) if WHOLE else paged_tools(tools) if PAGED else tools
+  return tools + REGISTER_TOOLS if REGISTER else tools
 
 
 def relay(route: str, **fields: Any) -> dict[str, Any]:
@@ -922,6 +961,23 @@ def list_clauses(path: str, offset: int = 1) -> list[dict[str, Any]]:
   return text(r.get("text") or "")
 
 
+def register_rows(path: str, parts: str = "") -> list[dict[str, Any]]:
+  """Writes empty register rows for a document (regtools.py)."""
+  r = relay("tools/register_rows", path=resolve(path), parts=parts)
+  if not r.get("ok"):
+    raise ValueError(r.get("error") or f"could not list {path}")
+  return text(r.get("text") or "")
+
+
+def compare_register(path: str, files: list[str] | str | None = None) -> list[dict[str, Any]]:
+  """Compares a register with the other files (regtools.py)."""
+  files = [files] if isinstance(files, str) else files or []
+  r = relay("tools/compare_register", path=resolve(path), files=[resolve(f) for f in files])
+  if not r.get("ok"):
+    raise ValueError(r.get("error") or f"could not compare {path}")
+  return text(r.get("text") or "")
+
+
 def view(
     path: str, page: int = 1, region: str | None = None
 ) -> list[dict[str, Any]]:
@@ -947,6 +1003,8 @@ PAGED_HANDLERS = {
     "read_file": read_file_paged,
     "read_document": read_document_paged,
     **({"list_clauses": list_clauses} if WHOLE else {}),
+    **({"register_rows": register_rows, "compare_register": compare_register}
+       if REGISTER else {}),
 }
 
 

@@ -3,6 +3,9 @@
 Only files on the task's own source list count, and only what a command plainly
 prints: `cat` shows a file in full; `head`, `grep`, a script or a cut pipe shows
 a part. A command that is not understood counts for nothing.
+
+In the plain5 flow a keyword search (`grep`, or `sed` and `awk` with a pattern) is told
+apart from a read: it shows the lines that match and nothing around them.
 """
 
 from __future__ import annotations
@@ -13,7 +16,8 @@ import re
 import shlex
 from typing import Iterable
 
-FULL, PART = "full", "part"
+FULL, PART, SEARCH = "full", "part", "search"
+_SEARCH = {"grep", "egrep", "fgrep", "rg", "zgrep", "pdfgrep"}
 _FULL = {"cat", "nl", "tac", "less", "more", "bat", "batcat"}
 _PART = {"head", "tail", "sed", "awk", "gawk", "grep", "egrep", "fgrep", "rg", "zgrep",
          "zcat", "strings", "cut", "sort", "uniq", "column", "jq", "xmllint", "od", "xxd",
@@ -26,6 +30,8 @@ _WORDS = {"do", "then", "else", "if", "elif", "while", "until", "time", "sudo", 
 _HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1([^\n]*)\n(.*?)(?:\n[ \t]*\2[ \t]*(?=\n|$)|\Z)",
                       re.S)
 _TEXT = re.compile(r"(['\"])((?:(?!\1)[^\n\\]|\\.){1,300})\1")
+# a sed or awk program that prints matching lines: /x/p, /x/, $2 ~ /x/ {print $1}
+_MATCHING = re.compile(r"(?:\$\d+\s*~\s*)?/(?:[^/\\]|\\.)+/I?\s*(?:p|\{\s*print\b[^}]*\})?")
 MAX_COMMAND = 60_000
 
 
@@ -78,13 +84,36 @@ def _split(tokens: list[str]) -> list[tuple[list[str], str]]:
   return out + ([(words, "")] if words else [])
 
 
+def _pipe(parts: list[tuple[list[str], str]], i: int) -> list[list[str]]:
+  """The commands that the output of command `i` goes through."""
+  out = []
+  while parts[i][1] in ("|", "|&") and i + 1 < len(parts):
+    i += 1
+    out.append(parts[i][0])
+  return out
+
+
 def _quoted_paths(code: str, cwd: str, known: Sources) -> list[str]:
   """Source files named in the text of a program."""
   return [p for _, text in _TEXT.findall(code) for p in known.match(text, cwd)]
 
 
-def parse(command: str, cwd: str, paths: Iterable[str]) -> dict[str, str]:
-  """The source files that `command` prints: `{path: "full" or "part"}`."""
+def _searches(words: list[str]) -> bool:
+  """Whether a simple command prints only the lines that match a pattern."""
+  name = posixpath.basename(words[0]) if words else ""
+  plain = [w for w in words[1:] if not w.startswith("-")]
+  if name in ("sed", "awk", "gawk"):  # not a range of lines, nor what a pattern leaves out
+    return bool(plain) and _MATCHING.fullmatch(plain[0].strip()) is not None
+  # an empty pattern prints every line
+  return name in _SEARCH and (len(plain) == 0 or plain[0] not in ("", ".", "^", "$", ".*"))
+
+
+def parse(command: str, cwd: str, paths: Iterable[str],
+          searches: bool = False) -> dict[str, str]:
+  """The source files that `command` prints: `{path: "full" or "part"}`.
+
+  With `searches` (plain5) a file of which only matching lines were printed is "search".
+  """
   known = Sources(paths)
   found: dict[str, str] = {}
   if len(command) > MAX_COMMAND or not known.paths:
@@ -92,7 +121,7 @@ def parse(command: str, cwd: str, paths: Iterable[str]) -> dict[str, str]:
 
   def note(names: list[str], extent: str) -> None:
     for name in names:
-      if found.get(name) != FULL:
+      if found.get(name) != FULL and not (extent == SEARCH and name in found):
         found[name] = extent
 
   bodies: list[str] = []
@@ -139,6 +168,8 @@ def parse(command: str, cwd: str, paths: Iterable[str]) -> dict[str, str]:
     follows = posixpath.basename(parts[i + 1][0][0]) if (
         after in ("|", "|&") and i + 1 < len(parts)) else ""
     whole = not follows or follows in ("cat", "nl")
+    some = SEARCH if searches and (_searches(words) or any(
+        _searches(p) for p in _pipe(parts, i))) else PART
     name, rest = posixpath.basename(args[0]) if args else "", args[1:]
     files = []
     for word in rest:
@@ -155,18 +186,18 @@ def parse(command: str, cwd: str, paths: Iterable[str]) -> dict[str, str]:
     if name == "pdftotext":
       if rest[-1] == "-":
         paged = any(w in ("-f", "-l") for w in rest)
-        note(files, FULL if whole and not paged else PART)
+        note(files, FULL if whole and not paged else some)
     elif name in ("unzip", "7z", "bsdtar"):
       if any(w.startswith("-p") or w in ("-so", "-c") for w in rest):
-        note(files, PART)
+        note(files, some)
     elif name in ("grep", "egrep", "fgrep", "rg", "zgrep"):
       if not any(re.fullmatch(r"-\w*[lcqL]\w*|--(?:count|quiet|files\S*)", w) for w in rest):
-        note(files, PART)
+        note(files, some)
     elif name == "sed":
       if not any(re.match(r"-\w*i|--in-place", w) for w in rest):
-        note(files, PART)
+        note(files, some)
     elif name in _FULL:
-      note(files, FULL if whole else PART)
+      note(files, FULL if whole else some)
     elif name in _PART:
-      note(files, PART)
+      note(files, some)
   return found

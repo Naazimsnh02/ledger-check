@@ -57,6 +57,7 @@ import documents
 import flow
 import gate
 import register
+import regtools
 import sources
 import taskbridge
 import views
@@ -105,6 +106,7 @@ MAX_BACKOFF_SEC = 300
 MAX_ARGV_PROMPT = 100_000
 TASK_TOOLS = ("shell", "read_file", "write_file", "edit_file", "read_document", "view")
 CLAUSE_TOOLS = ("list_clauses",)  # added in the plain4 flow (register.py)
+REGISTER_TOOLS = ("register_rows", "compare_register")  # plain5 (regtools.py)
 INDIRECT_APP_TOOLS = ("app_tools", "app_call")
 DEFAULT_MAX_EAGER_TOOLS = 100
 # Models built into agy 1.5.21 for a Gemini API key (`agy models`); agy applies
@@ -894,7 +896,9 @@ async def configure(
     n += 1
     bridge = f"task{n}"
   mode = flow.flow_mode()
-  task_tools = TASK_TOOLS + (CLAUSE_TOOLS if mode == "plain4" else ())
+  registers = "register" in flow.p5()
+  task_tools = (TASK_TOOLS + (CLAUSE_TOOLS if mode in ("plain4", "plain5") else ())
+                + (REGISTER_TOOLS if registers else ()))
   discovered: list[tuple[dict[str, Any], list[str]]] = []
   unavailable = []
   for server, names in zip(session.mcp_servers, await discover(session)):
@@ -923,8 +927,9 @@ async def configure(
   bridge_env: dict[str, str] = {
       "TASK_RELAY_URL": relay.url,
       "TASK_WORKDIR": session.workdir,
-      **({"TASK_PAGED": "1"} if mode in ("plain3", "plain4") else {}),
-      **({"TASK_WHOLE": "1"} if mode == "plain4" else {}),
+      **({"TASK_PAGED": "1"} if mode in ("plain3", "plain4", "plain5") else {}),
+      **({"TASK_WHOLE": "1"} if mode in ("plain4", "plain5") else {}),
+      **({"TASK_REGISTER": "1"} if registers else {}),
       **(
           {
               "TASK_INDIRECT_SERVERS": json.dumps(
@@ -960,9 +965,13 @@ async def configure(
       else f"`{s['name']}` ({len(names)} tools)" for s, names in indirect
   ]
   note_parts = []
-  if mode == "plain4":
+  if mode in ("plain4", "plain5"):
     note_parts.append(
         f"`{prefix(bridge)}list_clauses` lists the clauses and labelled rows of a document.")
+  if registers:
+    note_parts.append(
+        f"`{prefix(bridge)}register_rows` turns that list into empty register rows, and"
+        f" `{prefix(bridge)}compare_register` compares a register with the other files.")
   if apps:
     note_parts.append(
         f"The task also offers apps through these MCP servers: {', '.join(apps)}."
@@ -1087,13 +1096,14 @@ async def solve(session: taskbridge.Session) -> str:
   checks = gate.Gate(session)
   compactions = turns = 0  # compactions of the main conversation (plain3)
   spent, costs = 0.0, {}  # dollars, in all and by conversation (plain3)
-  paged = flow.flow_mode() in ("plain3", "plain4")
-  whole = flow.flow_mode() == "plain4"
+  paged = flow.flow_mode() in ("plain3", "plain4", "plain5")
+  whole = flow.flow_mode() in ("plain4", "plain5")
   reads = sources.Reads(session, checks, flow.WORK_DIR) if paged else None
   office = apps.Apps(session) if paged else None
   routes = {**documents.routes(checks, reads, whole), **views.routes(checks, reads),
             **(reads.routes() if reads else {}),
-            **(register.routes(checks, reads) if whole else {})}
+            **(register.routes(checks, reads) if whole else {}),
+            **(regtools.routes(checks, reads, flow.WORK_DIR) if "register" in flow.p5() else {})}
   async with work_home() as home:
     async with gate.GateRelay(session, checks, routes) as relay:
       relay.paged = paged

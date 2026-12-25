@@ -41,6 +41,10 @@ returned for them with the requirement rows (register.py). While a doubt that ma
 no firm position, or a unit in those parts has no row, the agent is sent back, at most
 `PLE_MAX_GATE_TURNS` times; the second time only within the budget. Reads also count what
 a document's plain text leaves out (dropped.py). `PLE_REVIEW=1` puts the review back.
+`PLE_FLOW=plain5` is plain4 with further rules and checks, each behind a switch
+`PLE_P5_<NAME>` that is on unless it is 0 (plain5.py). What the settled doubts quote is
+looked up in the files that were opened (quotes.py). Checks of an earlier script that newly
+fail after a change go back once. Two tools help with registers (regtools.py).
 In plain3 `PLE_REVIEW2=1` adds a second review when checks still fail after the first.
 `PLE_REVIEWER=1` adds a reviewer in a new conversation, whose findings go to the agent.
 
@@ -71,6 +75,8 @@ import clauses
 import doubts
 import installed
 import lint
+import plain5
+import quotes
 import register
 import sources
 import stages
@@ -321,10 +327,15 @@ RECORD = ("checks.csv", "search.csv", "decisions.csv", "compare.csv")
 
 def flow_mode() -> str:
   mode = os.environ.get("PLE_FLOW") or "v2"
-  if mode not in ("v2", "plain", "plain2", "plain3", "plain4"):
+  if mode not in ("v2", "plain", "plain2", "plain3", "plain4", "plain5"):
     raise ValueError(
-        f"PLE_FLOW must be v2, plain, plain2, plain3 or plain4, not {mode!r}")
+        f"PLE_FLOW must be v2, plain, plain2, plain3, plain4 or plain5, not {mode!r}")
   return mode
+
+
+def p5() -> frozenset[str]:
+  """The switches of plain5 that are on; none in any other mode."""
+  return plain5.switches() if flow_mode() == "plain5" else frozenset()
 
 
 def limit(name: str, default: int) -> int:
@@ -345,7 +356,7 @@ def task_budget() -> float:
 
 def contract(workdir: str = "") -> str:
   """What the check script must do, for the prompts."""
-  text = checks.CONTRACT4 if flow_mode() == "plain4" else checks.CONTRACT
+  text = checks.CONTRACT4 if flow_mode() in ("plain4", "plain5") else checks.CONTRACT
   return text.format(script=CHECK_FILE, home=workdir or "the task's folder")
 
 
@@ -364,8 +375,8 @@ def draft_prompt(instruction: str, workdir: str = "", found: str = "") -> str:
   if mode == "plain3":
     rules += "\n" + stages.PLAIN3_BASE + "\n" + stages.PLAIN3_RULES.format(
         record=RECORD_FILE, brief=BRIEF_FILE, contract=contract(workdir))
-  if mode == "plain4":
-    rules += "\n\n" + stages.PLAIN4_RULES.format(
+  if mode in ("plain4", "plain5"):
+    rules += "\n\n" + plain5.rules(stages.PLAIN4_RULES, p5()).format(
         record=RECORD_FILE, brief=BRIEF_FILE, contract=contract(workdir))
   return f"{instruction}\n\n---\nThroughout:\n{rules}" + (f"\n\n{found}" if found else "")
 
@@ -405,17 +416,24 @@ class Flow:
     self.exhausted = exhausted
     mode = flow_mode()
     self.plain = mode != "v2"
-    self.gated = mode == "plain4"
+    self.gated = mode in ("plain4", "plain5")
+    self.p5 = p5()
     self.reviewed = (os.environ.get("PLE_REVIEW") == "1" if self.gated else
                      mode in ("plain2", "plain3") and os.environ.get("PLE_REVIEW") != "0")
     # plain3: what the agent was shown, and how often the engine compacted its
     # conversation so far.
-    self.recorded = mode in ("plain3", "plain4")
+    self.recorded = mode in ("plain3", "plain4", "plain5")
     self.reads = (reads or sources.Reads(session, gate, WORK_DIR)) if self.recorded else None
     self.compactions = compactions
     self.compactions_met = self.compact_turns = 0
     self.max_returns, self.max_compact = MAX_FILE_RETURNS, MAX_COMPACT_TURNS
     if self.recorded:
+      self.reads.searches = "reading" in self.p5
+      self.shelf: quotes.Shelf | None = None  # plain5: the source files as text
+      # plain5: checks of the earlier script that passed before the last change and fail
+      # now, to quote back, and whether a repair turn was sent for them.
+      self.broken: list[str] = []
+      self.broken_sent = False
       self.max_repairs = limit("PLE_MAX_REPAIRS", MAX_REPAIRS4 if self.gated else MAX_REPAIRS)
       self.max_gates, self.gates = limit("PLE_MAX_GATE_TURNS", MAX_GATE_TURNS), 0
       self.gate_asked = False  # what is asked only once in a task was asked
@@ -685,6 +703,7 @@ class Flow:
     # a script from an earlier attempt says nothing about this one
     await self.quiet(f"rm -f {CHECK_FILE} {OLD_CHECK_FILE} {CHECK_OUT} {FINDINGS_FILE}")
     await self.reads.start([*self.deliverables, *([self.folder] if self.folder else [])])
+    self.reads.deliverables = list(self.deliverables)
 
   async def record(self, when: str) -> bool:
     """Logs what the record file holds; true when it is too thin to use."""
@@ -810,7 +829,8 @@ class Flow:
       if not held or path in self.deliverables or path.startswith(WORK_DIR + "/"):
         continue
       units = held["units"]
-      shown[path] = {"units": [u for a, b in held["seen"] for u in units[a - 1 : b]]}
+      shown[path] = {"units": [u for a, b in held["seen"] for u in units[a - 1 : b]],
+                     "seen": held["seen"], "total": len(units)}
       gaps = sources.gaps(held["seen"], len(units))
       if gaps:
         cut[path] = f"units {sources.spans(gaps)} of {len(units)} not shown"
@@ -823,10 +843,16 @@ class Flow:
     """
     log, ask = self.session.log, not self.gate_asked
     data, _ = await self.gate.fetch(RECORD_FILE)
-    rows = [f.line() for f in doubts.failures(data, ask)]
-    shown, cut = self.listed()
+    loose = "triggers" in self.p5
+    failed = doubts.failures(data, ask, loose, "onfile" in self.p5)
     record = doubts.rows_of(data)
-    asked = register.demands(shown, record)
+    unsure = await self.look_up(record, failed) if "settled" in self.p5 else ""
+    rows = [f.line() for f in failed]
+    shown, cut = self.listed()
+    asked = register.demands(shown, record, loose)
+    if loose:  # the task's text is a working file, which list_clauses is not for
+      asked.notes = [n for n in asked.notes if WORK_DIR + "/" not in n
+                     and not n.startswith(posixpath.basename(BRIEF_FILE))]
     missing = register.missing(shown, record, asked.wanted)
     cut = {path: what for path, what in cut.items() if path in asked.whole}
     text = stages.register_findings(missing, cut, bare=asked.bare)
@@ -846,7 +872,40 @@ class Flow:
                 f"{' ...' if len(units) > 12 else ''}"[:300])
     for line in asked.notes[:5]:
       await log(f"gate: not compared: {line}"[:300])
-    return rows, text, stages.governing_notes(asked.notes)
+    notes = (stages.governing_notes(asked.notes), unsure)
+    return rows, text, "\n\n".join(x for x in notes if x)
+
+  async def look_up(self, record: list[dict[str, str]], failed: list[doubts.Failure]) -> str:
+    """Looks up what the settled doubts quote (plain5).
+
+    Args:
+      record: The record's rows.
+      failed: The rows that block the finish; those whose quotation is not there are added.
+
+    Returns:
+      What could not be verified, for a turn that is sent anyway.
+    """
+    log = self.session.log
+    if self.shelf is None:
+      self.shelf = quotes.Shelf(self.gate, self.reads.sources or {})
+    found = await self.guarded("quotes", self.compare_quotes(record))
+    if found is None:
+      return plain5.unverified(["the lookup itself failed, so no quotation was verified"])
+    wrong, unsure = found
+    for n, why in wrong.items():
+      if all(f.row != n for f in failed):
+        failed.append(doubts.Failure(n, record[n - 2].get("text", ""), why))
+    failed.sort(key=lambda f: f.row)
+    await log(f"quotes: {len(wrong)} settled row(s) without a quotation that holds,"
+              f" {len(unsure)} not verified")
+    for line in unsure[:10]:
+      await log(f"quotes: not verified: {line}"[:300])
+    return plain5.unverified(unsure)
+
+  async def compare_quotes(self, record: list[dict[str, str]]) -> tuple[dict[int, str], list[str]]:
+    return await quotes.check(
+        record, self.shelf, await self.reads.opened(), await self.reads.searched(),
+        self.session.instruction, bool(self.session.mcp_servers))
 
   async def gate_rounds(self) -> None:
     """Sends the agent back while its record leaves something unsettled."""
@@ -873,9 +932,9 @@ class Flow:
       record, _ = await self.gate.fetch(RECORD_FILE)
       budget = self.share(CLOSE_SHARE)
       await log(f"gate: sending turn {self.gates} of at most {self.max_gates}")
-      await self.revise("gate", self.turn(stages.gate_prompt(
+      await self.revise("gate", self.turn(plain5.edit(stages.gate_prompt(
           rows, listing, [self.check_findings(), *others], WORK_DIR, BRIEF_FILE, RECORD_FILE,
-          CHECK_FILE, budget and int(budget // 60)), budget_sec=budget))
+          CHECK_FILE, budget and int(budget // 60)), plain5.GATE, self.p5), budget_sec=budget))
       if self.undone and record:
         # the files are the earlier ones again, so what was settled in them is not
         await self.session.write_file(RECORD_FILE, record)
@@ -929,9 +988,9 @@ class Flow:
     text = stages.check_findings(
         contract(self.session.workdir or ""), CHECK_FILE, why=run.why, total=run.total,
         failed=run.failed, lines=run.lines, removed=self.gone, scan=scan,
-        undone=self.undone, most=checks.MAX_LINES, epsilon=self.gated)
+        undone=self.undone, most=checks.MAX_LINES, epsilon=self.gated, broken=self.broken)
     # `held` keeps their number until the next turn is judged
-    self.gone, self.undone = [], ""
+    self.gone, self.undone, self.broken = [], "", []
     return text
 
   async def repair_rounds(self) -> None:
@@ -943,21 +1002,26 @@ class Flow:
       # possible exemptions that no prompt has quoted yet are worth one turn, except in
       # plain4: there they only go along with a turn that has another reason
       scan = [] if self.gated else self.new_scan()
-      if not (run.failed or self.gone or ask or scan):
+      if not (run.failed or self.gone or ask or scan or self.broken):
         return
+      # plain5: one turn more than the maximum, once, for checks that passed before
+      extra = bool(self.broken) and not self.broken_sent
       why = (f"{self.repairs} repair turn(s) were already sent"
-             if self.repairs >= self.max_repairs else
+             if self.repairs >= self.max_repairs and not extra else
              "the quota is used up" if self.exhausted() else self.may_start(MIN_TURN_SEC))
-      if not why and (self.repairs or not (run.failed or self.gone)):
+      if not why and (self.repairs or not (run.failed or self.gone or self.broken)):
         why = await self.over_budget("a repair turn")  # the first on a failure still runs
       if why:
         await self.log_checks("not sent back", f"; {why}")
         return
       self.repairs += 1
+      self.broken_sent = self.broken_sent or bool(self.broken)
       self.script_turn = self.script_turn or ask
       budget = self.share(CLOSE_SHARE)
       await log(f"checks: sending repair turn {self.repairs} of at most {self.max_repairs}"
-                f" ({run.text()}, {len(self.gone)} failing check(s) dropped)"[:400])
+                f" ({run.text()}, {len(self.gone)} failing check(s) dropped"
+                f"{f', {len(self.broken)} earlier check(s) newly fail' if self.broken else ''})"
+                [:400])
       await self.revise("repair", self.turn(stages.repair_prompt(
           self.check_findings(), WORK_DIR, BRIEF_FILE, CHECK_FILE,
           budget and int(budget // 60)), budget_sec=budget))
@@ -980,6 +1044,7 @@ class Flow:
     """
     old, held = self.checked, self.held
     pending = self.gone  # not yet quoted: this turn was sent for something else
+    broken = self.broken  # the same
     new = await self.run_checks() if await self.changed(old, stamp) else old
     worse = "a file was lost or broken" if lost else ""
     if new is not old and not lost and there and old.usable and new.usable and (
@@ -993,7 +1058,7 @@ class Flow:
                      f" {worse}. The saved files are again those from before that change."
                      " The check script is as you left it.")
     if new is old:
-      self.held = len(pending)
+      self.held = len(pending) + len(broken)
       await self.log_checks(f"after {name}", f"; restored, {worse}" if worse
                             else ", nothing changed")
       return
@@ -1007,7 +1072,14 @@ class Flow:
                                f" version on the new files: {before.text()}"[:300])
         pending = [x for x in pending if not checks.names(new.script, x)
                    ] + checks.dropped(old, new, before)
-    self.gone, self.held = pending, len(pending)
+        if "regress" in self.p5:
+          broken = [x for x in broken if not checks.names(new.script, x)]
+          broken += [x for x in checks.newly_failing(old, new, before) if x not in broken]
+          if broken:
+            await self.session.log(f"checks: {len(broken)} check(s) of the earlier version"
+                                   " passed before the change and fail now")
+    self.gone, self.broken = pending, broken
+    self.held = len(pending) + len(broken)
     await self.log_checks(f"after {name}", (f"; restored, {worse}" if worse else "; kept") + (
         f", not passed: {self.held} failing check(s) dropped" if self.held else ""))
     for line in self.checked.lines[:5]:

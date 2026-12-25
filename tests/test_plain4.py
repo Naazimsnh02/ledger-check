@@ -158,10 +158,10 @@ class Unchanged(unittest.TestCase):
     self.assertEqual(len(checks.scan(b"TOL = 1e-6\nx <= y + 1e-9\nabs(a-b) < 1e-9\n")), 3)
 
   def test_modes(self):
-    for mode in ("v2", "plain", "plain2", "plain3", "plain4"):
+    for mode in ("v2", "plain", "plain2", "plain3", "plain4", "plain5"):
       with mock.patch.dict(os.environ, {"PLE_FLOW": mode}):
         self.assertEqual(flow.flow_mode(), mode)
-    with mock.patch.dict(os.environ, {"PLE_FLOW": "plain5"}):
+    with mock.patch.dict(os.environ, {"PLE_FLOW": "plain6"}):
       self.assertRaises(ValueError, flow.flow_mode)
 
 

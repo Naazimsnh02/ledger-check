@@ -24,6 +24,7 @@ import documents
 import dropped
 import gate
 import installed
+import sources
 import taskbridge
 
 # pylint: disable=protected-access
@@ -508,7 +509,7 @@ def _within(units: list[dict[str, Any]], part: str) -> set[int]:
   return out
 
 
-def _named_in(source: str, paths: Any) -> list[str]:
+def named_in(source: str, paths: Any) -> list[str]:
   """The documents that a cell names: by path, else by file name, else without ending."""
   low = _flat(source)
   for name in (lambda p: p, posixpath.basename,
@@ -531,7 +532,18 @@ class Demands:
   notes: list[str]  # what keeps the comparison from being made
 
 
-def demands(listed: dict[str, dict[str, Any]], rows: list[dict[str, str]]) -> Demands:
+def _has_row(path: str, part: str, rows: list[dict[str, str]]) -> bool:
+  """Whether a requirement row for a document names a part, by its number if it has one."""
+  number = re.search(r"\d+(?:[.\-]\d+)*[a-z]?", part, re.I)
+  key = _norm(number[0] if number else part)
+  return bool(key) and any(
+      _holds(_flat(" ".join(r.get(k, "") for k in ("source", "id", "clause", "text"))), key)
+      for r in rows if re.match(r"req|clause", r.get("kind", "").lower())
+      and named_in(r.get("source", ""), [path]))
+
+
+def demands(listed: dict[str, dict[str, Any]], rows: list[dict[str, str]],
+            loose: bool = False) -> Demands:
   """The units inside the parts that the record's governing rows mark as applying.
 
   A governing row has the document in `source`, the parts in `applies_to` and the reason
@@ -540,6 +552,9 @@ def demands(listed: dict[str, dict[str, Any]], rows: list[dict[str, str]]) -> De
   Args:
     listed: As for `missing`.
     rows: The record's rows.
+    loose: Leaves out notes that the agent can do nothing about (plain5): a document that
+      list_clauses cannot read, and a part whose name code did not find in the list although
+      the list was read to its end or a requirement row covers the part.
   """
   mine = [r for r in rows if r.get("kind", "").lower().startswith("govern")]
   out = Demands(len(mine), {}, set(), [], [])
@@ -551,9 +566,11 @@ def demands(listed: dict[str, dict[str, Any]], rows: list[dict[str, str]]) -> De
       out.bare.append(f"{source}: {parts or 'ALL'}")
     if not applies and (not parts or _ALL.fullmatch(parts)):
       continue
-    paths = _named_in(source, listed)
+    paths = named_in(source, listed)
     if not paths:
-      if applies and re.search(r"\.\w{2,4}\b", source):
+      ends = re.search(r"\.\w{2,4}\b", source)
+      if applies and ends and not (loose and not any(
+          x in READ for x in re.findall(r"\.\w{2,4}\b", source.lower()))):
         out.notes.append(f"{source}: list_clauses was not called for it")
       continue
     if not parts:
@@ -573,6 +590,9 @@ def demands(listed: dict[str, dict[str, Any]], rows: list[dict[str, str]]) -> De
         held = _within(units, part)
         if held:
           marks.setdefault(path, []).append((held, applies))
+        elif applies and loose and (_has_row(path, part, rows) or not sources.gaps(
+            listed[path].get("seen") or [], listed[path].get("total") or 1)):
+          continue
         elif applies:
           out.whole.add(path)
           out.notes.append(f"{path}: no listed unit is called \"{part.strip()[:60]}\"")

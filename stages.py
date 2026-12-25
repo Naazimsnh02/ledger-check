@@ -15,6 +15,8 @@ import posixpath
 import re
 import zipfile
 
+import plain5
+
 ROUTES = ("calculation", "model", "memo")
 MAX_SHOWN = 40
 
@@ -757,10 +759,11 @@ def _bullets(lines: list[str], most: int) -> str:
 def check_findings(contract: str, script: str, *, why: str = "", total: int = 0,
                    failed: int = 0, lines: list[str] = (), removed: list[str] = (),
                    scan: list[str] = (), undone: str = "", most: int = 30,
-                   epsilon: bool = False) -> str:
+                   epsilon: bool = False, broken: list[str] = ()) -> str:
   """What the harness found when it ran the check script; "" when there is nothing.
 
-  `epsilon` says that a floating-point epsilon may stay in the script (plain4).
+  `epsilon` says that a floating-point epsilon may stay in the script (plain4). `broken`
+  are lines of the earlier script that passed before the last change and fail now (plain5).
   """
   parts = []
   if undone:
@@ -782,6 +785,15 @@ def check_findings(contract: str, script: str, *, why: str = "", total: int = 0,
         f" has them, so they do not count as passed:\n{_bullets(list(removed), most)}\n"
         "Put each one back and make the deliverable pass it, or quote in a comment in the"
         " script the sentence of the brief that makes it not apply.")
+  if broken:
+    parts.append(
+        "These checks of your earlier script passed before your last change. The earlier script"
+        " fails them on the files as they are now, and your present script does not report"
+        f" them:\n{_bullets(list(broken), most)}\n"
+        "For each one, find out what your change did to the deliverable. Where a required"
+        " result, part, row or statement was lost, restore it. Where the earlier check was wrong"
+        " or only its wording is out of date, quote in a comment in the script the sentence of"
+        " the source that shows it, and test the requirement in its present form.")
   if scan:
     parts.append(
         "These lines of your check script may let a failure pass:\n"
@@ -794,6 +806,10 @@ def check_findings(contract: str, script: str, *, why: str = "", total: int = 0,
 
 # The lists of one gate turn, at most this long each.
 MAX_GATE_ROWS, MAX_GATE_IDS = 40, 25
+
+# The rule blocks of plain5 (plain5.py), each of which a turn can send by itself.
+P5_NAMES = tuple(plain5.BLOCKS)
+p5_block = plain5.block
 
 
 def register_findings(missing: dict[str, list[dict]], cut: dict[str, str],

@@ -114,6 +114,8 @@ class Reads:
     self._names: re.Pattern[str] | None = None
     self.paused = False  # another conversation is reading
     self.tops: dict[str, str] = {}  # top folder: what it is a link to
+    self.searches = False  # plain5: a keyword search is noted, but is no read
+    self.deliverables: list[str] = []  # plain5: what the flow found, for regtools.py
 
   # What was delivered.
 
@@ -235,12 +237,14 @@ class Reads:
       if link != target:
         command = re.sub(rf"(?<![\w/.\-]){re.escape(link)}(?![\w.\-])",
                          lambda _, t=target: t, command)
-    read = shellreads.parse(command, real(home), names)
+    read = shellreads.parse(command, real(home), names, self.searches)
     if read and not _LISTS.search(command):  # a listing names files without a reason
       self.mention("", text)
     for path, extent in read.items():
       entry = self._file(names[path])
-      if entry.get("shell") != shellreads.FULL:
+      if extent == shellreads.SEARCH:
+        entry["searched"] = True
+      elif entry.get("shell") != shellreads.FULL:
         entry["shell"] = shellreads.PART if cut else extent
 
   def unreadable(self, path: str, why: str) -> None:
@@ -414,7 +418,8 @@ class Reads:
       share, what = min(out) if out else (1.0, "")
       note = "read in part with shell commands"
       return share / 2, f"{what}; {note}" if what else f"{note} only"
-    return min(out) if out else (1.0, "never opened")
+    return min(out) if out else (1.0, "only searched by keyword, never read" if entry.get(
+        "searched") else "never opened")
 
   def rank(self, path: str) -> int:
     """0 for a file the task names, 1 for one that a document read by the agent
@@ -428,6 +433,22 @@ class Reads:
       return 1
     home = posixpath.normpath(self.session.workdir or "/").rstrip("/") + "/"
     return 2 if _GOVERNS.search(path.removeprefix(home).replace("_", " ")) else 3
+
+  async def opened(self) -> set[str]:
+    """The source files of which something was shown, a keyword search apart (plain5)."""
+    return await self._with(("lines", "units", "marked", "shell", "boxes"))
+
+  async def searched(self) -> set[str]:
+    """The source files of which only matching lines were shown (plain5)."""
+    return await self._with(("searched",)) - await self.opened()
+
+  async def _with(self, keys: tuple[str, ...]) -> set[str]:
+    was = [p for p, e in self.files.items() if any(e.get(k) for k in keys)]
+    names, real = list(dict.fromkeys([*(self.sources or {}), *was])), {}
+    for i in range(0, len(names), 400):
+      real.update(await self.gate.canonical(names[i : i + 400]))
+    held = {real.get(p, p) for p in was}
+    return {p for p in self.sources or {} if p in was or real.get(p, p) in held}
 
   async def unread(self) -> dict[str, Any] | None:
     """What was not shown: `gaps`, `unreadable`, `tracked`, `cut`; None if unknown.
