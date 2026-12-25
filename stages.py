@@ -378,6 +378,9 @@ Requirements and design
   it to every such item, not only where you first noticed it.
 - A tolerance or limit in the brief is for checking, never an allowance to design into.
   Parts that join meet exactly, with no overlap and no gap.
+  A check for interference between solids tests every pair, joined parts of one run
+  included, and counts any overlap above zero as a failure. Fix what it finds; do not
+  note it as a risk and deliver.
 - Keep the final design slightly inside every hard limit, by about 1-2%. Where the brief
   sets a margin, use that one. Where it scores the design on least cost or a minimum, stay
   inside by at least the rounding of the reported value, and add no more.
