@@ -25,7 +25,8 @@ import shellreads
 import taskbridge
 
 MAX_FILES = 3000
-MAX_LISTED = 25  # files named in the prompt
+MAX_LISTED = 12  # files named in the prompt, unless PLE_MAX_UNREAD says otherwise
+MAX_REFERENCES = 20  # a text that names more files is a listing, not a reference
 MAX_RANGES = 6  # gaps named for one file
 SAVE_SEC = 15
 # Folders to look in when the task's own folder is the whole disk.
@@ -44,6 +45,7 @@ _GOVERNS = re.compile(
     r"|standards?|criteria|criterion|requirements?|procedures?|addend(?:um|a)"
     r"|amend(?:ment|ed)s?|rfis?|rev(?:ision|ised)?s?[ _.\-]?[a-z\d]?|supersed\w*"
     r"|errata|bulletins?)(?![a-z])", re.I)
+_LISTS = re.compile(r"(?<![\w/.\-])(?:ls|find|tree|du|md5sum|sha256sum|wc|stat|file)\s")
 _NAMED = re.compile(r"(?<![\w/.:~\-])/[\w.\-]+(?:/[\w.\-]+)*/?")
 _SHOWN = re.compile(r"(?:page|\d+ x \d+ px, frame) (\d+) of (\d+)")
 _BOX = re.compile(r"\(x (\d+)%-(\d+)%, y (\d+)%-(\d+)% of the page\)")
@@ -101,6 +103,8 @@ class Reads:
     self.cut = False
     self.files: dict[str, dict[str, Any]] = {}
     self.saved_at, self.dirty = 0.0, False
+    self.referred: set[str] = set()  # files named in documents the agent has read
+    self._names: re.Pattern[str] | None = None
     self.paused = False  # another conversation is reading
     self.tops: dict[str, str] = {}  # top folder: what it is a link to
 
@@ -147,12 +151,36 @@ class Reads:
             if box else [0, 0, 1, 1])
     self._units(path, unit, count)["boxes"].setdefault(str(n), []).append(area)
 
-  async def shell(self, command: str, cut: bool) -> None:
+  def mention(self, path: str, text: str) -> None:
+    """Notes the source files that a document names, from the text just shown.
+
+    Args:
+      path: The document; "" when it is not known.
+      text: What the agent saw of it.
+    """
+    if not self.sources:
+      return
+    by_name: dict[str, list[str]] = {}
+    for source in self.sources:
+      by_name.setdefault(posixpath.basename(source).lower(), []).append(source)
+    if self._names is None:
+      self._names = re.compile(r"(?<![\w\-])(?:" + "|".join(
+          re.escape(n) for n in sorted(by_name, key=len, reverse=True)) + r")(?![\w\-])")
+    found = set(self._names.findall(text.lower()))
+    if len(found) <= MAX_REFERENCES:
+      home = self.session.workdir or "/"
+      own = posixpath.normpath(posixpath.join(home, path)) if path else ""
+      new = {p for n in found for p in by_name[n]} - {own}
+      self.dirty = self.dirty or not new <= self.referred
+      self.referred |= new
+
+  async def shell(self, command: str, cut: bool, text: str = "") -> None:
     """Notes the source files that a shell command printed.
 
     Args:
       command: The command as the agent wrote it.
       cut: Whether the agent saw only the start of the output.
+      text: The output as shown.
     """
     if not self.sources:
       return
@@ -168,7 +196,10 @@ class Reads:
       if link != target:
         command = re.sub(rf"(?<![\w/.\-]){re.escape(link)}(?![\w.\-])",
                          lambda _, t=target: t, command)
-    for path, extent in shellreads.parse(command, real(home), names).items():
+    read = shellreads.parse(command, real(home), names)
+    if read and not _LISTS.search(command):  # a listing names files without a reason
+      self.mention("", text)
+    for path, extent in read.items():
       entry = self._file(names[path])
       if entry.get("shell") != shellreads.FULL:
         entry["shell"] = shellreads.PART if cut else extent
@@ -184,13 +215,15 @@ class Reads:
       if self.paused:
         return {"ok": True}
       if fields.get("shell"):
-        await self.shell(str(fields["shell"]), bool(fields.get("cut")))
+        await self.shell(str(fields["shell"]), bool(fields.get("cut")),
+                         str(fields.get("text") or ""))
       elif fields.get("image"):
         self.view(path, "")
       elif fields.get("unreadable"):
         self.unreadable(path, str(fields["unreadable"]))
       else:
         self.lines(path, int(fields["start"]), int(fields["end"]), int(fields["total"]))
+        self.mention(path, str(fields.get("text") or ""))
       await self.save()
       return {"ok": True}
 
@@ -206,7 +239,7 @@ class Reads:
     try:
       await self.session.write_file(self.path, json.dumps({
           "key": self.key, "sources": self.sources, "cut": self.cut,
-          "files": self.files}).encode())
+          "files": self.files, "referred": sorted(self.referred)}).encode())
     except taskbridge.TaskError as exc:
       self.dirty = True
       await self.session.log(f"sources: the record was not saved ({exc})"[:300])
@@ -218,6 +251,7 @@ class Reads:
       old = json.loads(data or b"")
       if old["key"] == self.key and isinstance(old["sources"], dict):
         self.sources, self.cut, self.files = old["sources"], old["cut"], old["files"]
+        self.referred = set(old.get("referred") or [])
         await self.session.log(f"sources: went on with the saved record of"
                                f" {len(self.files)} file(s)")
         return
@@ -310,14 +344,17 @@ class Reads:
     return min(out) if out else (1.0, "never opened")
 
   def rank(self, path: str) -> int:
-    """0 for a file the task names, 1 for one that looks like it governs, else 2."""
+    """0 for a file the task names, 1 for one that a document read by the agent
+    names, 2 for one that looks like it governs, else 3."""
     name, text = posixpath.basename(path).lower(), self.session.instruction.lower()
     stem = posixpath.splitext(name)[0]
     if name in text or len(stem) > 5 and re.search(
         rf"(?<![\w\-]){re.escape(stem)}(?![\w\-])", text):
       return 0
+    if path in self.referred:
+      return 1
     home = posixpath.normpath(self.session.workdir or "/").rstrip("/") + "/"
-    return 1 if _GOVERNS.search(path.removeprefix(home).replace("_", " ")) else 2
+    return 2 if _GOVERNS.search(path.removeprefix(home).replace("_", " ")) else 3
 
   async def unread(self) -> dict[str, Any] | None:
     """What was not shown: `gaps`, `unreadable`, `tracked`, `cut`; None if unknown.

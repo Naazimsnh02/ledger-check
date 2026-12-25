@@ -30,7 +30,8 @@ against the record in the review, and a turn that has the agent reread the recor
 the engine compacted the conversation. The agent also writes one script that tests every
 hard requirement on the saved files (checks.py). The harness runs it after every turn that
 changed something, sends the agent back while it fails (`PLE_MAX_REPAIRS`), and undoes a
-turn after which more checks fail. The first prompt lists the installed tools and what the
+turn after which more checks fail. Above `PLE_TASK_BUDGET_USD` no optional turn starts.
+The first prompt lists the installed tools and what the
 task's apps hold (apps.py); the review gets the findings of lint.py.
 `PLE_REVIEW2=1` adds a second review when checks still fail after the first.
 `PLE_REVIEWER=1` adds a reviewer in a new conversation, whose findings go to the agent.
@@ -281,6 +282,8 @@ MAX_COMPACT_TURNS, COMPACT_SHARE = 2, 0.5
 CHECK_FILE = WORK_DIR + "/checks.py"
 OLD_CHECK_FILE, CHECK_OUT = WORK_DIR + "/checks_previous.py", WORK_DIR + "/checks.out"
 MAX_REPAIRS = 3
+# plain3: above this cost, in dollars, no further optional turn starts.
+TASK_BUDGET_USD = 12.0
 # plain3 with PLE_REVIEWER=1: where the reviewer may write, its report as sent to the
 # agent, and where the agent's working files are while the reviewer reads.
 REVIEWER_DIR, FINDINGS_FILE = "/tmp/ple-review", WORK_DIR + "/findings.md"
@@ -315,6 +318,14 @@ def limit(name: str, default: int) -> int:
   if raw and not raw.isdigit():
     raise ValueError(f"{name} must be a whole number, not {raw!r}")
   return int(raw) if raw else default
+
+
+def task_budget() -> float:
+  """The task's soft limit in dollars, from the environment (plain3)."""
+  raw = (os.environ.get("PLE_TASK_BUDGET_USD") or "").strip()
+  if raw and not re.fullmatch(r"\d+(?:\.\d+)?", raw):
+    raise ValueError(f"PLE_TASK_BUDGET_USD must be an amount in dollars, not {raw!r}")
+  return float(raw) if raw else TASK_BUDGET_USD
 
 
 def contract(workdir: str = "") -> str:
@@ -367,6 +378,7 @@ class Flow:
       compactions: Callable[[], int] = lambda: 0,
       office: Any = None,
       read_only: Callable[[bool], None] = lambda on: None,
+      spent: Callable[[], float] = lambda: 0.0,
   ):
     self.session, self.gate, self.turn = session, gate, turn
     self.tokens = tokens
@@ -392,9 +404,13 @@ class Flow:
       self.read_only = read_only
       self.checked = checks.Run(why="it was never run")  # on the files as they are now
       self.repairs = 0
-      self.scan_told: set[str] = set()
-      self.scan_turn = self.script_turn = False
-      self.gone: list[str] = []  # checks that a new version of the script dropped
+      self.scanned = self.script_turn = False
+      # Failing checks that a new version of the script dropped, to quote back,
+      # and how many of them the files count as failing.
+      self.gone: list[str] = []
+      self.held = 0
+      self.max_unread = limit("PLE_MAX_UNREAD", sources.MAX_LISTED)
+      self.budget, self.spent = task_budget(), spent
       self.undone = ""  # what was put back after the last turn, for the next prompt
     self.deliverables = deliverable_paths(
         session.instruction, session.workdir or ""
@@ -445,7 +461,8 @@ class Flow:
         await self.guarded("compaction", self.after_compaction(need))
       if self.reviewed:
         await self.guarded("review", self.review())
-        if self.recorded and os.environ.get("PLE_REVIEW2") == "1" and self.checked.failed:
+        if (self.recorded and os.environ.get("PLE_REVIEW2") == "1" and self.checked.failed
+            and not await self.over_budget("the second review")):
           await self.guarded("review", self.review())
       if self.recorded:
         await self.guarded("checks", self.repair_rounds())
@@ -682,6 +699,8 @@ class Flow:
         why = f"{self.max_compact} such turns were already sent"
       else:
         why = "the quota is used up" if self.exhausted() else self.may_start(need)
+        if not why and self.compact_turns:
+          why = await self.over_budget("a further reread turn")
       new, self.compactions_met = (
           self.compactions() - self.compactions_met, self.compactions())
       if why:
@@ -712,10 +731,10 @@ class Flow:
       await self.session.log(
           f"sources: {len(unread['gaps'])} of {unread['tracked']} file(s) not shown in"
           f" full, {len(unread['unreadable'])} not readable with these tools")
-      for path, what in unread["gaps"][: sources.MAX_LISTED]:
+      for path, what in unread["gaps"][: self.max_unread]:
         await self.session.log(f"sources: {path}: {what}"[:300])
     thin = await self.record("before the review")
-    return {"sources": stages.sources_step(WORK_DIR, unread, sources.MAX_LISTED),
+    return {"sources": stages.sources_step(WORK_DIR, unread, self.max_unread),
             "record": stages.record_step(RECORD_FILE, thin), "brief": BRIEF_FILE,
             "findings": await self.review_findings()}
 
@@ -746,6 +765,15 @@ class Flow:
     for line in found:
       await self.session.log(f"lint: {line}"[:300])
     return found
+
+  async def over_budget(self, what: str) -> str:
+    """Why an optional turn may not start because of the task's cost, or ""."""
+    spent = self.spent()
+    if spent <= self.budget:
+      return ""
+    await self.session.log(f"budget: ${spent:.2f} spent, over the soft limit of"
+                           f" ${self.budget:.2f}; {what} is left out")
+    return "the task's soft budget is spent"
 
   # The check script (plain3).
 
@@ -781,21 +809,20 @@ class Flow:
       await self.session.log(f"checks: {line}")
 
   def new_scan(self) -> list[str]:
-    """Lines of the script that may be exemptions and were not quoted back yet."""
-    if not self.checked.usable:
+    """Lines of the script that may be exemptions; quoted back once in a task."""
+    if self.scanned or not self.checked.usable:
       return []
-    text = lambda x: x.partition("): ")[2]
-    return [x for x in checks.scan(self.checked.script) if text(x) not in self.scan_told
-            ][: checks.MAX_SCAN]
+    return checks.scan(self.checked.script)[: checks.MAX_SCAN]
 
   def check_findings(self) -> str:
     """What the next prompt says about the check script; counts it as said."""
     scan, run = self.new_scan(), self.checked
-    self.scan_told.update(x.partition("): ")[2] for x in scan)
+    self.scanned = self.scanned or run.usable
     text = stages.check_findings(
         contract(self.session.workdir or ""), CHECK_FILE, why=run.why, total=run.total,
         failed=run.failed, lines=run.lines, removed=self.gone, scan=scan,
         undone=self.undone, most=checks.MAX_LINES)
+    # `held` keeps their number until the next turn is judged
     self.gone, self.undone = [], ""
     return text
 
@@ -805,22 +832,22 @@ class Flow:
     while True:
       run = self.checked
       ask = not run.usable and not self.script_turn
-      # exemptions alone are worth one turn, not one for each new line
-      scan = not self.scan_turn and bool(self.new_scan())
-      if not (run.failed or self.gone or ask or scan):
+      # possible exemptions that no prompt has quoted yet are worth one turn
+      if not (run.failed or self.gone or ask or self.new_scan()):
         return
       why = (f"{self.repairs} repair turn(s) were already sent"
              if self.repairs >= self.max_repairs else
              "the quota is used up" if self.exhausted() else self.may_start(MIN_TURN_SEC))
+      if not why and (self.repairs or not (run.failed or self.gone)):
+        why = await self.over_budget("a repair turn")  # the first on a failure still runs
       if why:
         await self.log_checks("not sent back", f"; {why}")
         return
       self.repairs += 1
       self.script_turn = self.script_turn or ask
-      self.scan_turn = self.scan_turn or scan
       budget = self.share(CLOSE_SHARE)
       await log(f"checks: sending repair turn {self.repairs} of at most {self.max_repairs}"
-                f" ({run.text()}, {len(self.gone)} note(s) on dropped checks)"[:400])
+                f" ({run.text()}, {len(self.gone)} failing check(s) dropped)"[:400])
       await self.revise("repair", self.turn(stages.repair_prompt(
           self.check_findings(), WORK_DIR, BRIEF_FILE, CHECK_FILE,
           budget and int(budget // 60)), budget_sec=budget))
@@ -828,7 +855,11 @@ class Flow:
 
   async def judge(self, name: str, there: list[str], stamp: str, message: str,
                   lost: bool) -> None:
-    """Keeps a revision only when no more checks fail than before it.
+    """Keeps a revision unless a file is lost or the script counts more failures.
+
+    Only the script as it is now decides. A revision may reword both the text of a
+    deliverable and the checks on that text, so an earlier version of the script
+    says nothing certain about the new files.
 
     Args:
       name: The snapshot from before the revision.
@@ -837,51 +868,38 @@ class Flow:
       message: The final message then.
       lost: Whether the revision lost or broke a file; the snapshot is back then.
     """
-    old = self.checked
+    old, held = self.checked, self.held
+    pending = self.gone  # not yet quoted: this turn was sent for something else
     new = await self.run_checks() if await self.changed(old, stamp) else old
-    put_back = ("After your last change the harness put the earlier files back: {}."
-                " The saved files are again those from before that change.")
-    if new is old:
-      if lost:
-        self.undone = put_back.format("a file was lost or broken")
-      await self.log_checks(f"after {name}", "; restored, a file was lost or broken" if lost
-                            else ", nothing changed")
-      return
-    same = new.script == old.script
-    old_now, worse, notes = None, "", []
-    if old.usable and not same and not lost:
-      # the version the agent had before also judges the new files
-      old_now = await self.run_checks(old.script)
-    if old.usable and not same:
-      notes = checks.removed(old, new, old_now)
-    if lost:
-      worse = "a file was lost or broken"
-    elif old.usable and there:
-      judged = old_now if old_now and (old_now.usable or not new.usable) else new
-      if not judged.usable:
-        worse = f"the result of the checks is not known: {judged.why}"
-      elif judged.failed > old.failed and judged.script == old.script:
-        worse = f"{judged.failed} checks fail, {old.failed} before"
-      elif new.usable and new.failed > old.failed:
-        worse = await self.fails_less(name, there, new)
-    if worse and not lost:
+    worse = "a file was lost or broken" if lost else ""
+    if new is not old and not lost and there and old.usable and new.usable and (
+        new.failed > old.failed + held):
+      worse = f"{new.failed} checks fail, {old.failed + held} before"
       await self.restore(name, there)
       if message:
         self.session.final_message = message
-    for note in notes:
-      await self.session.log(f"checks: the script changed: {note}"[:300])
-    if not new.usable and old.usable or worse and notes:
-      # an unusable or thinner script does not replace the one that worked
-      await self.session.write_file(CHECK_FILE, old.script)
-      await self.session.log("checks: the earlier version of the script was put back")
-      self.checked = old if worse else old_now or new
-    else:
-      self.checked = await self.run_checks() if worse else new
-    self.gone = notes
     if worse:
-      self.undone = put_back.format(worse)
-    await self.log_checks(f"after {name}", f"; {'restored' if worse else 'kept'}"
-                          + (f", {worse}" if worse else ""))
+      self.undone = ("After your last change the harness put the earlier files back:"
+                     f" {worse}. The saved files are again those from before that change."
+                     " The check script is as you left it.")
+    if new is old:
+      self.held = len(pending)
+      await self.log_checks(f"after {name}", f"; restored, {worse}" if worse
+                            else ", nothing changed")
+      return
+    if worse:
+      self.checked = old if new.script == old.script else await self.run_checks()
+    else:
+      self.checked = new
+      if old.usable and new.usable and new.script != old.script:
+        before = await self.run_checks(old.script)
+        await self.session.log("checks: the script changed; for information, its earlier"
+                               f" version on the new files: {before.text()}"[:300])
+        pending = [x for x in pending if not checks.names(new.script, x)
+                   ] + checks.dropped(old, new, before)
+    self.gone, self.held = pending, len(pending)
+    await self.log_checks(f"after {name}", (f"; restored, {worse}" if worse else "; kept") + (
+        f", not passed: {self.held} failing check(s) dropped" if self.held else ""))
     for line in self.checked.lines[:5]:
       await self.session.log(f"checks: {line}")
 
@@ -891,30 +909,13 @@ class Flow:
     data, _ = await self.gate.fetch(CHECK_FILE)
     return (data or None) != old.script
 
-  async def fails_less(self, name: str, there: list[str], new: checks.Run) -> str:
-    """Why the files in the snapshot are better by the new script, or "".
-
-    A script that tests more may fail more on the same files, which is no reason
-    to undo a revision. So the new script also judges the files from before.
-    """
-    await self.file_problems()
-    now = [p for p, s in (await self.states(self.deliverables)).items() if s != "missing"]
-    await self.keep("revised", now)
-    try:
-      await self.restore(name, there)
-      before = await self.run_checks()
-    finally:
-      await self.restore("revised", now)
-    if before.usable and before.failed < new.failed:
-      return f"{new.failed} checks of the new script fail, {before.failed} on the earlier files"
-    return ""
-
   # The reviewer in a new conversation (plain3 with PLE_REVIEWER=1).
 
   async def fresh_review(self) -> None:
     """Has a reviewer who knows nothing of the work look for failures."""
     log = self.session.log
-    why = "the quota is used up" if self.exhausted() else self.may_start(2 * MIN_REVIEW_SEC)
+    why = ("the quota is used up" if self.exhausted() else self.may_start(2 * MIN_REVIEW_SEC)
+           or await self.over_budget("the reviewer"))
     if why:
       await log(f"reviewer: not started, {why}")
       return
@@ -964,7 +965,8 @@ class Flow:
       await log("reviewer: no findings")
       return
     await log(f"reviewer: {len(report):,} characters of findings, saved in {FINDINGS_FILE}")
-    why = "the quota is used up" if self.exhausted() else self.may_start(MIN_TURN_SEC)
+    why = ("the quota is used up" if self.exhausted() else self.may_start(MIN_TURN_SEC)
+           or await self.over_budget("the turn on the reviewer's findings"))
     if why:
       await log(f"reviewer: findings not passed on, {why}")
       return

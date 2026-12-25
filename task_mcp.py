@@ -490,7 +490,7 @@ def shell(command: str, timeout_sec: int = 600) -> list[dict[str, Any]]:
     known = header.startswith(marker) and size.isdigit() and len(size) < 20
     page = (shell_page(body, int(size), path) if known else
             shell_page(output, None, path, lost=bool(r.get("truncated"))))
-    seen("", shell=command, cut=timed or "\n[SHORTENED: " in page[-1000:])
+    seen("", shell=command, cut=timed or "\n[SHORTENED: " in page[-1000:], text=page)
     return text(status + "\n" + page)
   if header.startswith(marker) and size.isdigit() and len(size) < 20:
     if int(size) > SHELL_PREVIEW or timed:
@@ -768,9 +768,9 @@ def read_file_paged(
     out.append(line)
     used += len(line) + 1
     end = n
-  if end >= start:
-    seen(path, start=start, end=end, total=total)
   body = "\n".join(out)
+  if end >= start:
+    seen(path, start=start, end=end, total=total, text=body)
   if end == total:
     return text(body + (f"\n[lines {start}-{total} of {total}: the end of the file]"
                         if start > 1 or char > 1 else ""))

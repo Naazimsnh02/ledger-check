@@ -1279,7 +1279,7 @@ async def solve(session: taskbridge.Session) -> str:
         relay.write_only_in = flow.REVIEWER_DIR if on else ""
 
       await flow.Flow(session, checks, turn, lambda: used, lambda: exhausted,
-                      reads, lambda: compactions, office, read_only).run()
+                      reads, lambda: compactions, office, read_only, lambda: spent).run()
   await session.log(f"{name}: {count} run(s), tools {dict(tools)}")
   return session.final_message or NO_ANSWER
 

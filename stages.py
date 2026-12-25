@@ -498,16 +498,22 @@ End with the complete final answer to the task, in the form the task asks for, a
 earlier one had not been sent. Do not describe this review in it."""
 
 
+_WHICH_SOURCES = """\
+Many files on a shared store belong to other matters. Read only those that could govern
+   or change this job, judged from the brief, the file's name and folder, and references to
+   it in documents you have already read. Read those in the original and to the end, and
+   carry what they change into the work."""
+
+
 def sources_step(work: str, unread: dict | None, most: int) -> str:
   """Step 0 of the plain3 review: source files that were not shown in full."""
-  note = ("Files that the brief names come first, then those that look as if they govern"
-          " the work, then the rest. Counted is what read_file, read_document and view"
+  note = ("Files that the brief names come first, then those that documents you read refer"
+          " to, then those whose names suggest that they govern work, then the rest. Counted is what read_file, read_document and view"
           " returned and what a shell command plainly printed. What your scripts read is"
           " not tracked.")
   if unread is None:
     return ("0. Unread sources. The harness could not list the source files. List them"
-            " yourself, and read every one, or part of one, that you have not read in full."
-            f" {note}\n")
+            f" yourself. {_WHICH_SOURCES}\n")
   if unread["cut"]:
     note += (f" There are more source files than the {unread['tracked']:,} tracked; look"
              " through the rest yourself.")
@@ -521,15 +527,15 @@ def sources_step(work: str, unread: dict | None, most: int) -> str:
             f" shown to you in full, or cannot be read with these tools. {note}\n")
   listed = "\n".join(f"   - {path}: {what}" for path, what in gaps[:most])
   if len(gaps) > most:
-    listed += f"\n   - and {len(gaps) - most} more files with smaller gaps"
+    listed += f"\n   - and {len(gaps) - most} more files, further down in the order below"
   return f"""\
 0. Unread sources. These source files, or parts of them, were never shown to you:
 {listed}
    {note}
-   Read each one now, in the original and to the end, and carry what it changes into the
-   work. Where one does not apply, or you did read all of it with a script, say so in
-   {work}/review.csv: one row with its path as source, result NOT APPLICABLE or READ, and
-   the reason as basis.
+   {_WHICH_SOURCES}
+   Dispose of all the others together in ONE row of {work}/review.csv, with result
+   NOT APPLICABLE or READ and one reason. Do not open a file only to rule it out, and do not
+   write a row for each.
 """
 
 
@@ -638,9 +644,10 @@ def check_findings(contract: str, script: str, *, why: str = "", total: int = 0,
         " its wording is not the source's, and quote the source's sentence beside it.")
   if removed:
     parts.append(
-        "Your check script changed, and it seems to test less than before:\n"
-        f"{_bullets(list(removed), most)}\nPut each of these checks back, or quote in a"
-        " comment in the script the sentence of the brief that makes it wrong.")
+        "These checks failed before your last change, and your check script no longer"
+        f" has them, so they do not count as passed:\n{_bullets(list(removed), most)}\n"
+        "Put each one back and make the deliverable pass it, or quote in a comment in the"
+        " script the sentence of the brief that makes it not apply.")
   if scan:
     parts.append(
         "These lines of your check script may let a failure pass:\n"

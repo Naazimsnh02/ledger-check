@@ -92,8 +92,10 @@ class Box(Session):
 
 class Base(unittest.TestCase):
 
-  def go(self, *turns, session=None, events=(), ends=(), **env):
-    """Runs plain3; turn n gets the dict of files to write (None removes one)."""
+  def go(self, *turns, session=None, events=(), ends=(), costs=(), **env):
+    """Runs plain3; turn n gets the dict of files to write (None removes one).
+
+    `costs` holds the task's cost after each turn."""
     s, calls, count = session or Box(TASK), [], [0]
     self.switched = []
 
@@ -117,7 +119,8 @@ class Base(unittest.TestCase):
     clean = {k: v for k, v in os.environ.items() if not k.startswith("PLE_")}
     with mock.patch.dict(os.environ, {**clean, "PLE_FLOW": "plain3", **env}, clear=True):
       self.flow = flow.Flow(s, gate.Gate(s), turn, lambda: 0, lambda: s.exhausted, None,
-                            lambda: count[0], None, self.switched.append)
+                            lambda: count[0], None, self.switched.append,
+                            lambda: costs[min(len(calls), len(costs)) - 1] if costs else 0)
       asyncio.run(self.flow.run())
     return s, calls
 
@@ -199,42 +202,89 @@ class Checks(Base):
     self.assertEqual((s.files[DATA], s.files[MEMO]), (b"{}", b"# Memo\nok\n"))
     self.assertTrue(any("a file was lost or broken" in x for x in self.logs(s)))
 
-  def test_a_dropped_check_does_not_hide_a_failure(self):
+  def test_a_dropped_failure_is_not_passed(self):
     # the review removes the check it fails instead of the failure
     s, calls = self.go({SCRIPT: script("ok", "beam")}, {SCRIPT: script("ok")})
-    self.assertIn(flow.OLD_CHECK_FILE, s.ran)
     self.assertNotIn(flow.OLD_CHECK_FILE, s.files)
-    self.assertTrue(any("the script changed: on the same files the earlier version finds 1"
-                        in x for x in self.logs(s)))
-    self.assertIn("the earlier version still reports: FAIL | beam", calls[2][1])
-    self.assertIn("Put each of these checks back", calls[2][1])
+    self.assertIn("checks: the script changed; for information, its earlier version on the"
+                  " new files: 2 run, 1 failed", s.logs)
+    self.assertIn("checks: after review, 1 run, 0 failed; kept, not passed: 1 failing"
+                  " check(s) dropped", s.logs)
     self.assertEqual(len(calls), 3)  # said once
+    self.assertIn("no longer has them", calls[2][1])
+    self.assertEqual(calls[2][1].count("FAIL | "), 1)
+    self.assertIn("FAIL | beam", calls[2][1])
 
-  def test_a_dropped_check_and_a_worse_file(self):
-    s, calls = self.go({SCRIPT: script("ok", "beam")}, {SCRIPT: script("x"), MEMO: b"x"},
+  def test_a_dropped_failure_put_back_does_not_undo_the_turn(self):
+    both = script("ok", "beam")
+    s, calls = self.go({SCRIPT: both}, {SCRIPT: script("ok")},
+                       {SCRIPT: both, MEMO: b"ok, better"}, {MEMO: b"ok beam"})
+    self.assertIn("checks: after repair, 2 run, 1 failed; kept", s.logs)
+    self.assertEqual((len(calls), s.files[MEMO]), (4, b"ok beam"))
+
+  def test_a_dropped_failure_is_still_told_after_another_turn(self):
+    s, calls = self.go({SCRIPT: script("ok", "beam")}, {SCRIPT: script("ok")},
+                       events=[0, 1])
+    self.assertIn("was compacted while", calls[2][1])
+    self.assertIn("FAIL | beam", calls[3][1])
+    self.assertEqual(len(calls), 4)
+
+  def test_a_check_dropped_after_it_was_met(self):
+    s, calls = self.go({SCRIPT: script("ok", "beam")}, {SCRIPT: script("ok"), MEMO: b"ok beam"})
+    self.assertEqual(len(calls), 2)
+
+  def test_text_and_checks_rewritten_together(self):
+    # the old checks look for the old wording, so they fail on the new text
+    first = script("A verdict", "index lands", "item closes")
+    new = script("Verdict", "resolution index", "can be closed", "met", "basis")
+    text = b"Verdict: resolution index met on this basis; it can be closed."
+    s, calls = self.go({SCRIPT: first, MEMO: b"A verdict: index lands, item closes"},
+                       {SCRIPT: new, MEMO: text})
+    self.assertEqual(len(calls), 2)
+    self.assertEqual((s.files[MEMO], s.files[SCRIPT]), (text, new))
+    self.assertEqual(s.final_message, "summary 2")
+    self.assertEqual(self.logs(s), [
+        "checks: after the work, 3 run, 0 failed",
+        "checks: the script changed; for information, its earlier version on the new files:"
+        " 3 run, 3 failed",
+        "checks: after review, 5 run, 0 failed; kept", "checks: at the end, 5 run, 0 failed"])
+
+  def test_fewer_checks_that_never_failed_bring_no_turn(self):
+    _, calls = self.go({SCRIPT: script("ok", "Memo")}, {SCRIPT: script("ok"), MEMO: b"ok"})
+    self.assertEqual(len(calls), 2)
+
+  def test_the_new_script_counts_more_failures(self):
+    s, calls = self.go({SCRIPT: script("ok")}, {SCRIPT: script("x", "y"), MEMO: b"z"},
                        PLE_MAX_REPAIRS="1")
     self.assertEqual(s.files[MEMO], b"# Memo\nok\n")
-    self.assertEqual(s.files[SCRIPT], script("ok", "beam"))
-    self.assertIn("1 of 2 checks failed", calls[2][1])
+    self.assertEqual(s.files[SCRIPT], script("x", "y"))
+    self.assertIn("2 of 2 checks failed", calls[2][1])
 
-  def test_more_checks_do_not_undo_a_better_file(self):
-    s, _ = self.go({SCRIPT: script("ok", "beam")},
-                   {SCRIPT: script("ok", "beam", "x", "y", "z"), MEMO: b"ok beam"},
-                   PLE_MAX_REPAIRS="0")
-    self.assertEqual(s.files[MEMO], b"ok beam")
-    self.assertIn("checks: after review, 5 run, 3 failed; kept", s.logs)
+  def test_a_script_that_stops_working_is_asked_for_once(self):
+    s, calls = self.go({SCRIPT: script("ok")}, {SCRIPT: b"1 / 0", MEMO: b"new"})
+    self.assertEqual(len(calls), 3)
+    self.assertIn("could not use your check script", calls[2][1])
+    self.assertEqual(s.files[MEMO], b"new")
 
-  def test_the_new_checks_judge_both_versions(self):
-    s, _ = self.go({SCRIPT: script("k")}, {SCRIPT: script("k", "Memo", "ok"), MEMO: b"k"},
-                   PLE_MAX_REPAIRS="0")
-    self.assertEqual(s.files[MEMO], b"# Memo\nok\n")
-    self.assertTrue(any("2 checks of the new script fail, 0 on the earlier" in x
-                        for x in self.logs(s)))
-
-  def test_a_script_that_stops_working_is_put_back(self):
-    s, calls = self.go({SCRIPT: script("ok")}, {SCRIPT: b"1 / 0"}, PLE_MAX_REPAIRS="1")
-    self.assertEqual(s.files[SCRIPT], script("ok"))
-    self.assertIn("checks: at the end, 1 run, 0 failed", s.logs)
+  def test_the_soft_budget(self):
+    fails = {SCRIPT: script("beam")}
+    s, calls = self.go(fails, costs=[5, 13], PLE_REVIEW2="1", PLE_REVIEWER="1")
+    self.assertEqual(len(calls), 3)  # work, review, one repair
+    self.assertIn("budget: $13.00 spent, over the soft limit of $12.00; a repair turn is left"
+                  " out", s.logs)
+    for what in ("the second review", "the reviewer"):
+      self.assertTrue(any(what in x for x in self.logs(s, "budget")), what)
+    s, calls = self.go(fails, costs=[5, 13], PLE_TASK_BUDGET_USD="20.5")
+    self.assertEqual((len(calls), self.logs(s, "budget")), (5, []))
+    self.assertRaises(ValueError, self.go, PLE_TASK_BUDGET_USD="much")
+    # one reread turn and the return of a broken file still run
+    s, calls = self.go({SCRIPT: script("ok"), DATA: b"{"}, events=[1, 1], costs=[13])
+    self.assertEqual(sum("was compacted while" in c[1] for c in calls), 1)
+    self.assertIn("/app/out/data.json", calls[-1][1])
+    self.assertEqual(len(calls), 5)
+    # possible exemptions are no failure
+    _, calls = self.go({SCRIPT: script("ok", more="tol = 1\n")}, costs=[13], PLE_REVIEW="0")
+    self.assertEqual(len(calls), 1)
 
   def test_a_missing_script_is_asked_for_and_never_blocks(self):
     s, calls = self.go()
@@ -412,6 +462,23 @@ class ShellReads(unittest.TestCase):
       self.assertEqual(shellreads.parse(command, "/app", self.PATHS), want, command)
     self.assertIn(a, shellreads.parse(
         "python3 -c \"print(open('/app/in/a.md').read())\"", "/app", self.PATHS))
+
+  def test_files_that_documents_refer_to(self):
+    s = Session("Do it.")
+    reads = sources.Reads(s, gate.Gate(s), "/tmp/ple")
+    reads.sources = {f"/app/in/{n}": 9 for n in (
+        "a.md", "Load Table.xlsx", "x.md", "Site_Specification.md")}
+    reads.sources.update({f"/app/more/f{n}.md": 9 for n in range(40)})
+    reads.mention("in/a.md", "See a.md and LOAD TABLE.xlsx, not max.md.")
+    self.assertEqual(reads.referred, {"/app/in/Load Table.xlsx"})
+    reads.mention("in/a.md", " ".join(f"f{n}.md" for n in range(40)))  # a listing
+    self.assertEqual(len(reads.referred), 1)
+    self.assertEqual([reads.rank(f"/app/in/{n}") for n in (
+        "Load Table.xlsx", "Site_Specification.md", "x.md")], [1, 2, 3])
+    asyncio.run(reads.shell("ls in; cat in/a.md", False, "x.md"))
+    self.assertEqual(len(reads.referred), 1)
+    asyncio.run(reads.shell("cat in/a.md", False, "as in x.md."))
+    self.assertIn("/app/in/x.md", reads.referred)
 
   def test_recorded_and_ordered(self):
     async def play():
@@ -626,6 +693,15 @@ class Engine(unittest.TestCase):
     self.assertIn("cost: turn 2 (main), run 1, $0.50; task so far $1.50", s.logs)
     _, _, s = self.solve([(sid, "A", 1.0), (sid, "B", 1.5)], PLE_FLOW="plain2")
     self.assertFalse([x for x in s.logs if x.startswith("cost:")])
+
+  def test_the_reported_cost_reaches_the_budget(self):
+    sid = engine.SID
+    _, calls, s = self.solve([(sid, "A", 7.0), (sid, "B", 13.5)],
+                             session=Box(TASK, files={MEMO: b"ok", DATA: b"{}"}),
+                             PLE_FLOW="plain3", PLE_REVIEWER="1")
+    self.assertEqual(len(calls), 2)
+    self.assertIn("budget: $13.50 spent, over the soft limit of $12.00; the reviewer is left"
+                  " out", s.logs)
 
   def test_the_reviewer_is_a_new_conversation(self):
     sid, other = engine.SID, "0" * 8 + engine.SID[8:]

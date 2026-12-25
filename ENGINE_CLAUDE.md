@@ -16,6 +16,8 @@ engine and `submission.yaml` is not touched.
 | `PLE_MAX_REPAIRS` | `3` | `plain3`: most turns sent because the agent's check script fails |
 | `PLE_MAX_FILE_RETURNS` | `2` | `plain3`: most turns sent because a deliverable is missing or broken |
 | `PLE_MAX_COMPACT_TURNS` | `2` | `plain3`: most reread turns after compactions |
+| `PLE_MAX_UNREAD` | `12` | `plain3`: most unread source files listed in the review |
+| `PLE_TASK_BUDGET_USD` | `12` | `plain3`: soft limit on the task's cost as the CLI reports it. Above it these no longer start: second review, repairs after the first, the reviewer and its findings turn, reread turns after the first. A task can still end above it |
 | `PLE_LOG_READ_CHARS` | `20000` | characters of each file or document read that reach the log. The evaluator's own record stops at 20,000; above that the rest goes out as `read <path>: characters a-b` log lines. The run log is bounded, so a very high value can push other lines out |
 | `CLAUDE_BIN` | `/opt/harness/bin/claude` | the CLI |
 | `CLAUDE_MODEL` | `claude-opus-5-5` | `--model` |
@@ -35,16 +37,18 @@ engine and `submission.yaml` is not touched.
 - `sources.py` notes what `read_file`, `read_document` and `view` delivered of each source
   file (`/tmp/ple/reads.json`), and what a shell command plainly printed (`shellreads.py`).
   The review starts with what was never shown: files the task names first, then those that
-  look as if they govern, then the largest gaps. What a script reads is not tracked.
+  documents already read name, then those that look as if they govern, then the largest gaps. What a script reads is not tracked.
 - The agent keeps `/tmp/ple/record.csv`; the task's text is in `/tmp/ple/brief.md`. Log
   lines: `sources:`, `record:`, `compaction:`.
 - Check script (`checks.py`): the agent writes `/tmp/ple/checks.py`, which tests every hard
   requirement on the saved files, prints `FAIL | item | requirement | found` lines and ends
   with `CHECKS: <n> run, <m> failed`. The harness runs it (at most 300 s) after the work and
   after each later turn that changed the files or the script. While it fails, the agent is
-  sent back. A turn after which more checks fail, or a file no longer opens, is undone. A
-  changed script is compared with its earlier version on the same files. Lines that look
-  like exemptions are quoted back once. A missing script never blocks delivery. Log:
+  sent back. A turn after which the script, as it is now, reports more failures than before,
+  or after which a file no longer opens, is undone. An earlier version of the script never
+  undoes a turn; its result is logged. When checks failed and a changed script reports none
+  because it dropped them, they are quoted back in a repair turn. Lines that look like
+  exemptions are quoted back once. A missing script never blocks delivery. Log:
   `checks:`.
 - First prompt: the installed tools, and what the apps hold (`apps.py`, read-only calls, at
   most 120 s and 200 calls; the whole list is in `/tmp/ple/apps.txt`). A record read through
@@ -56,6 +60,7 @@ engine and `submission.yaml` is not touched.
   change something are refused, and its edits by shell are undone. Its findings
   (`/tmp/ple/findings.md`) go to the agent, whose changes the check script judges. It needs
   a deliverable on disk. Log: `reviewer:`.
+- `budget:` lines say which turn was left out because of the cost.
 - `cost:` lines give the CLI's list-price estimate for each run and the task so far.
 - Most turns with the defaults: 1 work, 2 reread, 1 review, 3 repair, 2 file returns.
 - A `system` event with subtype `compact_boundary` in the stream counts as a compaction.

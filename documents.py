@@ -970,6 +970,7 @@ def routes(checks: gate.Gate, reads: Any = None) -> dict[str, Any]:
         text, summary, shown = await asyncio.to_thread(
             read_paged, *asked, fields.get("offset") or 1)
         reads.parts(path, *shown)
+        reads.mention(path, text)
         await reads.save()
     except (Unreadable, ValueError) as exc:
       if reads is not None and isinstance(exc, Unreadable) and data:
