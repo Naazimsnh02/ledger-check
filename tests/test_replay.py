@@ -272,7 +272,7 @@ class ReplayTest(unittest.TestCase):
       replay.Replay(self.trial, self.session, self.work, " \n")
     with self.assertRaisesRegex(ValueError, "the session ran in"):
       replay.Replay(self.trial, self.session, self.home / "agy-other", "x")
-    with self.assertRaisesRegex(ValueError, "plain3 or plain4"):
+    with self.assertRaisesRegex(ValueError, "plain4 or plain5"):
       self.go(PLE_FLOW="plain")
 
 
