@@ -35,9 +35,10 @@ The first prompt lists the installed tools and what the
 task's apps hold (apps.py); the review gets the findings of lint.py.
 `PLE_FLOW=plain4` keeps the tools, the record and the check script of plain3 and replaces
 the finish review with a gate that code decides. The rules are `stages.PLAIN4_RULES`. After
-the work the harness reads the record's doubts (doubts.py) and compares its requirement
-rows with the ids that the `list_clauses` tool returned (register.py). While a doubt is not
-settled from a source, or a listed clause has no row, the agent is sent back, at most
+the work the harness reads the record's doubts (doubts.py). It also takes the documents and
+parts that the record lists as governing, and compares the ids that the `list_clauses` tool
+returned for them with the requirement rows (register.py). While a doubt that matters has
+no firm position, or a unit in those parts has no row, the agent is sent back, at most
 `PLE_MAX_GATE_TURNS` times; the second time only within the budget. Reads also count what
 a document's plain text leaves out (dropped.py). `PLE_REVIEW=1` puts the review back.
 In plain3 `PLE_REVIEW2=1` adds a second review when checks still fail after the first.
@@ -815,35 +816,43 @@ class Flow:
         cut[path] = f"units {sources.spans(gaps)} of {len(units)} not shown"
     return shown, cut
 
-  async def gate_points(self) -> tuple[list[str], str]:
-    """What blocks the finish: rows of the record, and the text on its register."""
+  async def gate_points(self) -> tuple[list[str], str, str]:
+    """What blocks the finish: rows of the record, and the text on its register.
+
+    The third text does not block it, and goes along when a turn is sent.
+    """
     log, ask = self.session.log, not self.gate_asked
     data, _ = await self.gate.fetch(RECORD_FILE)
     rows = [f.line() for f in doubts.failures(data, ask)]
     shown, cut = self.listed()
-    missing = register.missing(shown, doubts.rows_of(data))
-    text = stages.register_findings(missing, cut)
+    record = doubts.rows_of(data)
+    asked = register.demands(shown, record)
+    missing = register.missing(shown, record, asked.wanted)
+    cut = {path: what for path, what in cut.items() if path in asked.whole}
+    text = stages.register_findings(missing, cut, bare=asked.bare)
     readable = any(posixpath.splitext(p.lower())[1] in register.READ
                    for p in self.reads.sources or {})
-    never = not shown and readable
-    if never and ask:
-      text = stages.NEVER_LISTED
+    if ask and readable and not asked.named:
+      text = stages.NO_GOVERNING
     await log(f"gate: {len(rows)} doubt row(s) not settled, "
-              + (f"{sum(map(len, missing.values()))} listed unit(s) without a row"
-                 f" in {len(shown)} document(s)" if shown else "list_clauses was never called")
+              + (f"{sum(map(len, missing.values()))} unit(s) without a row in the applying"
+                 f" parts of {len(asked.wanted)} governing document(s)" if asked.named else
+                 "no governing row in the record")
               + (f", {len(cut)} list(s) not read to the end" if cut else ""))
     for line in rows[:10]:
       await log(f"gate: {line}"[:300])
     for path, units in missing.items():
       await log(f"gate: {path}: no row for {', '.join(u['id'] for u in units[:12])}"
                 f"{' ...' if len(units) > 12 else ''}"[:300])
-    return rows, text
+    for line in asked.notes[:5]:
+      await log(f"gate: not compared: {line}"[:300])
+    return rows, text, stages.governing_notes(asked.notes)
 
   async def gate_rounds(self) -> None:
     """Sends the agent back while its record leaves something unsettled."""
     log = self.session.log
     while True:
-      rows, listing = await self.gate_points()
+      rows, listing, notes = await self.gate_points()
       if not rows and not listing:
         await log("gate: passed")
         return
@@ -854,7 +863,7 @@ class Flow:
       if why:
         await log(f"gate: points left, not sent back, {why}")
         return
-      others = []
+      others = [notes]
       if not self.gates:
         others.append(stages.lint_findings(await self.guarded("lint", self.lint()) or []))
         unread = await self.guarded("sources", self.reads.unread())
@@ -931,8 +940,10 @@ class Flow:
     while True:
       run = self.checked
       ask = not run.usable and not self.script_turn
-      # possible exemptions that no prompt has quoted yet are worth one turn
-      if not (run.failed or self.gone or ask or self.new_scan()):
+      # possible exemptions that no prompt has quoted yet are worth one turn, except in
+      # plain4: there they only go along with a turn that has another reason
+      scan = [] if self.gated else self.new_scan()
+      if not (run.failed or self.gone or ask or scan):
         return
       why = (f"{self.repairs} repair turn(s) were already sent"
              if self.repairs >= self.max_repairs else

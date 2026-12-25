@@ -61,6 +61,11 @@ NO_DOUBT = doubt(text="no doubt arose", touches="neither", settled_by="", redone
 FINE = record({"kind": "requirement", "text": "x", "source": "brief"}, NO_DOUBT)
 
 
+def governs(source, parts="ALL", **fields):
+  return {"kind": "governing", "source": source, "applies_to": parts, "status": "applies",
+          "basis": "the deliverable must satisfy it", **fields}
+
+
 def docx(body, **parts):
   """A Word file from its body and further parts, all as XML inside the root."""
   out = io.BytesIO()
@@ -167,12 +172,15 @@ class Rules(unittest.TestCase):
       text = " ".join(flow.draft_prompt("TASK", "/app").split())
     for words in ("never an allowance to design into", "no overlap and no gap", "about 1-2%",
                   "against every limit again", "void everything computed from it",
-                  "absent from every source", "by which instrument", "what it covers",
-                  "Report values unrounded", "call list_clauses", *COLUMNS[6:],
+                  "no governing rule decides the case", "the requirement is NOT MET",
+                  "not even conditionally or provisionally", "own rule of precedence",
+                  "is itself the finding", "State plainly what the records do establish",
+                  "build it by script from the output of list_clauses", "by which instrument", "what it covers",
+                  "Report values unrounded", "Call list_clauses", *COLUMNS[6:],
                   "at most 1e-6, relative", RECORD, flow.BRIEF_FILE):
       self.assertIn(words, text)
     for words in ("no exemption, tolerance or skip", "pass, fail or inconclusive", "{",
-                  "review.csv"):
+                  "review.csv", "both ways", "stated_in"):
       self.assertNotIn(words, text)
 
   def test_an_epsilon_is_no_exemption(self):
@@ -204,12 +212,19 @@ class Doubts(unittest.TestCase):
         (doubt(settled_by="provisional value kept"), "by an assumption"),
         (doubt(settled_by="assumed, typical practice"), "by an assumption"),
         (doubt(settled_by="conservative reading"), "by an assumption"),
-        (doubt(status="open", missing="soil report"), "`stated_in` does not"),
-        (doubt(status="open", stated_in="memo.md 3"), "`missing` does not"),
+        (doubt(settled_by="the engineer said so"), "names no source"),
+        (doubt(status="open", touches=""), "still open"),
+        (doubt(status="open", needed="a test, by the laboratory"), "still open"),
+        (doubt(status="not on file"), "`needed` does not name"),
+        (doubt(status="not on file", needed="a test, by the lab", redone=""), "`redone`"),
+        (doubt(status="Not on file", needed="a test, by the lab", settled_by="none"),
+         "does not quote the rule"),
+        (doubt(status="conflict", settled_by="spec.docx 1.2"), "precedence"),
+        (dict(kind="number", text="limit 4", status="conditional"), "used or it is void"),
         (dict(kind="assumption", text="Fy is 250", status="contradicted"), "contradicts it"),
         (dict(kind="assumption", text="Fy is 250", status="contradicted by S-1",
               redone="none"), "contradicts it")):
-      found = self.why(row)
+      found = self.why(row, ask=False)
       self.assertEqual(len(found), 1, row)
       self.assertIn(words, found[0])
 
@@ -219,11 +234,40 @@ class Doubts(unittest.TestCase):
         doubt(settled_by="assumed in clause 4.2 of the standard"),
         doubt(settled_by="computed: 4.2 kN/m2 * 3 m = 12.6 kN/m"),
         doubt(settled_by="", touches="neither"),
-        doubt(status="open", missing="no source gives the groundwater level",
-              stated_in="memo.md, section 3, both cases"),
+        doubt(settled_by="spec p. 4"),
+        doubt(status="open", touches="neither", settled_by="", redone=""),
+        doubt(status="conflict", settled_by='spec.docx: "the drawings take precedence"'),
+        doubt(status="not on file", needed="a test on this item, by the laboratory"),
+        dict(kind="number", text="limit 4", status="used"),
         dict(kind="assumption", status="holds"),
         dict(kind="assumption", status="not contradicted"),
         dict(kind="assumption", status="contradicted", redone="table 2 and the verdict")), [])
+
+  def test_a_record_that_is_not_on_file(self):
+    """Five open doubts, each with its missing fact named and disclosed, do not pass."""
+    old = io.StringIO()
+    names = ("kind", "text", "status", "touches", "settled_by", "redone", "missing", "stated_in")
+    writer = csv.DictWriter(old, names, restval="")
+    writer.writeheader()
+    for n in range(5):
+      writer.writerow({"kind": "doubt", "text": f"Which test governs lift {n}?",
+                       "status": "open", "touches": "final decision",
+                       "missing": "no test of this material", "stated_in": "memo, both cases"})
+    found = doubts.failures(old.getvalue().encode())
+    self.assertEqual([f.why for f in found], ["still open: it touches final decision"] * 5)
+
+    held = [doubt(id=f"D{n}", text=f"Which test governs lift {n}?", status="not on file",
+                  settled_by='spec.pdf 2.1: "a test of each material is required"',
+                  needed="a test of the placed material, by the laboratory",
+                  redone="the borrowed limits were taken out of the memo") for n in range(5)]
+    number = {"kind": "number", "text": "limit 121.98 from the earlier test", "depends_on": "D3"}
+    why = self.why(*held, {**number, "status": "used"})
+    self.assertEqual(len(why), 1)
+    self.assertIn("still used: limit 121.98", why[0])
+    self.assertEqual(len(self.why(*held, number)), 1)
+    self.assertEqual(self.why(*held, {**number, "status": "void"}), [])
+    self.assertEqual(self.why(*held, {**number, "depends_on": "D33"}), [])
+    self.assertEqual(self.why(*held), [])
 
   def test_no_doubt_at_all_is_asked_once(self):
     row = {"kind": "requirement", "text": "x"}
@@ -307,6 +351,41 @@ class Clauses(unittest.TestCase):
     self.assertEqual({p: [u["id"] for u in us] for p, us in left.items()},
                      {"/app/spec.docx": ["4.2"], "/app/plan.md": ["4.2"]})
     self.assertEqual(register.missing(listed, rows + [need(source="clause 4.2")]), {})
+
+
+  def test_only_applying_parts_are_demanded(self):
+    unit = lambda x, **f: {"id": x, "text": "", **f}
+    spec = [unit("PART 2"), unit("2.1", text="Walls, floors and roofs"), unit("PART 3"), unit("3.1"), unit("3.4"),
+            unit("3.4 (a)"), unit("3.4 (b)"), unit("30.1"), unit("Table 3")]
+    guide = [unit("Scope", depth=1), unit("Walls", depth=1), unit("Doors", depth=2),
+             unit("R-1"), unit("Roof", depth=1), unit("R-2")]
+    listed = {"/a/spec.pdf": {"units": spec}, "/a/guide.md": {"units": guide}}
+
+    def ids(*rows):
+      found = register.demands(listed, list(rows))
+      return {p: [u["id"] for u in held["units"]] for p, held in found.wanted.items()}, found
+    self.assertEqual(ids({"kind": "requirement", "source": "spec.pdf 3.1"})[0], {})
+    for parts, want in (
+        ("3.4", ["3.4", "3.4 (a)", "3.4 (b)"]), ("Section 3.4 (a); 2.1", ["2.1", "3.4 (a)"]),
+        ("3.4 Field tests and Table 3", ["3.4", "3.4 (a)", "3.4 (b)", "Table 3"]),
+        ("Walls, floors and roofs", ["2.1"]), ("Part 3", ["PART 3", "3.1", "3.4", "3.4 (a)", "3.4 (b)"]),
+        ("3.1.B", ["3.1"]), ("ALL", [u["id"] for u in spec])):
+      self.assertEqual(ids(governs("/a/spec.pdf", parts))[0], {"/a/spec.pdf": want}, parts)
+    self.assertEqual(ids(governs("guide.md", "Walls"))[0],
+                     {"/a/guide.md": ["Walls", "Doors", "R-1"]})
+    out = governs("spec.pdf", "3.4", status="does not apply", basis="no such tests")
+    self.assertEqual(ids(governs("spec.pdf", "Part 3"), out)[0],
+                     {"/a/spec.pdf": ["PART 3", "3.1"]})
+    self.assertEqual(ids(governs("spec.pdf"), out)[1].bare, [])
+    self.assertEqual(ids(out | {"basis": ""})[1].bare, ["spec.pdf: 3.4"])
+    self.assertEqual(ids(governs("spec.pdf", "3.4"), out | {"applies_to": "Part 3"})[0],
+                     {"/a/spec.pdf": ["3.4", "3.4 (a)", "3.4 (b)"]})
+    for row, words in ((governs("code.pdf"), "was not called"), (governs("spec.pdf", ""), "say"),
+                       (governs("spec.pdf", "9.9"), "no listed unit")):
+      wanted, found = ids(row)
+      self.assertEqual(wanted, {})
+      self.assertIn(words, found.notes[0])
+    self.assertEqual(ids(governs("none"))[1].notes, [])
 
 
 class Reader(unittest.TestCase):
@@ -463,29 +542,63 @@ class Turns(Base):
     def work(s):
       self.flow.reads.sources = {"/app/spec.docx": 9}
       self.flow.reads.clauses("/app/spec.docx", units, 1, 50)
-      return {RECORD: record({"kind": "requirement", "source": "spec.docx 4.1"}, NO_DOUBT),
+      return {RECORD: record(governs("/app/spec.docx"), NO_DOUBT,
+                             {"kind": "requirement", "source": "spec.docx 4.1"}),
               SCRIPT: script("done"), MEMO: b"done"}
 
     def fixed(s):
       self.flow.reads.clauses("/app/spec.docx", units, 51, 60)
-      return {RECORD: record(*({"kind": "requirement", "source": f"spec.docx {u['id']}"}
+      return {RECORD: record(governs("/app/spec.docx"), *({"kind": "requirement", "source": f"spec.docx {u['id']}"}
                                for u in units), NO_DOUBT)}
     s, calls = self.go4(work, fixed)
     self.assertEqual(self.kinds(calls), ["gate"])
-    self.assertIn("gave 49 unit(s)", calls[1][1])
+    self.assertIn("49 unit(s) from list_clauses", calls[1][1])
     self.assertIn("- /app/spec.docx: 4.2 (shall)", calls[1][1])
     self.assertNotIn("spec.docx: 4.1 ", calls[1][1])
-    self.assertIn("- and 9 more", calls[1][1])
+    self.assertIn("- and 24 more", calls[1][1])
     self.assertIn("units 51-60 of 60 not shown", calls[1][1])
     self.assertIn("gate: passed", s.logs)
 
-  def test_never_listed_is_said_once(self):
+  def test_documents_that_do_not_govern_are_not_demanded(self):
+    units = [{"id": f"4.{n}", "text": "shall"} for n in range(1, 223)]
+
+    def work(row):
+      def turn(s):
+        self.flow.reads.sources = {"/app/guide.pdf": 9, "/app/spec.docx": 9}
+        self.flow.reads.clauses("/app/guide.pdf", units, 1, 150)
+        self.flow.reads.clauses("/app/spec.docx", units, 1, 222)
+        return {RECORD: record(row, NO_DOUBT, {"kind": "requirement", "source": "spec.docx 4.7"}),
+                SCRIPT: script("done"), MEMO: b"done"}
+      return turn
+    for row in (governs("spec.docx", "4.7"), governs("none")):
+      s, calls = self.go4(work(row))
+      self.assertEqual(len(calls), 1)
+      self.assertIn("gate: passed", s.logs)
+    s, calls = self.go4(work(governs("spec.docx", "4.7; 4.8")))
+    self.assertEqual(self.kinds(calls), ["gate", "gate"])
+    self.assertIn("1 unit(s) from", calls[1][1])
+    # a governing document that was never listed is mentioned, but is no reason for a turn
+    s, calls = self.go4(work(governs("other.pdf", "2")))
+    self.assertEqual(len(calls), 1)
+    self.assertIn("list_clauses was not called for it", "\n".join(s.logs))
+
+  def test_possible_exemptions_only_go_along(self):
+    odd = script("done", head="near = abs(4 - 4.01) < 0.05\n")
+    self.assertTrue(checks.scan(odd, epsilon=True))
+    work = {RECORD: FINE, SCRIPT: odd, MEMO: b"done"}
+    self.assertEqual(len(self.go4(work)[1]), 1)
+    self.assertEqual(self.kinds(self.go(work, PLE_FLOW="plain3", PLE_REVIEW="0")[1]), ["repair"])
+    _, calls = self.go4({**work, RECORD: record(doubt(status="open"))}, {RECORD: FINE})
+    self.assertEqual(self.kinds(calls), ["gate"])
+    self.assertIn("near = abs(4", calls[1][1])
+
+  def test_no_governing_row_is_asked_once(self):
     def work(s):
       self.flow.reads.sources = {"/app/spec.docx": 9}
       return {RECORD: FINE, SCRIPT: script("done"), MEMO: b"done"}
     _, calls = self.go4(work)
     self.assertEqual(self.kinds(calls), ["gate"])
-    self.assertIn("You never called list_clauses", calls[1][1])
+    self.assertIn("has no governing row", calls[1][1])
     self.assertIn("/app/spec.docx: never opened", calls[1][1])
 
   def test_lint_goes_with_the_gate(self):

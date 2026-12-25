@@ -398,14 +398,27 @@ Doubts
 - When a source contradicts an assumption or an input you started from, void everything
   computed from it: list it, and redo every number, item and sentence from the right value.
   Never carry the old value forward "provisionally".
-- A doubt may stay open only when the fact that decides it is in none of the sources. Then
-  the deliverable says what is missing and what it would change, and gives the result both
-  ways where the task needs a result.
+- Every doubt that touches a hard requirement or the final decision ends in one firm
+  position, of exactly these kinds:
+  - settled: a quoted source or a computation decides it.
+  - not on file: the governing document requires a record, test, approval or determination,
+    and none is on file for this item. Then the requirement is NOT MET. Say so plainly, and
+    name the one thing that must be produced and by whom. Do not compute, state or apply
+    values from a substitute, a similar item, an earlier project or an assumption, not even
+    conditionally or provisionally.
+  - conflict: two sources differ. Apply the governing document's own rule of precedence,
+    quote it, and report the conflict.
+  A doubt that touches neither may stay open.
+- The absence of a required record is itself the finding. The decision does not wait for the
+  record and does not work around it.
 
 Verdicts and reports
 - Give every item of a required list of checks or items a result, with its basis. A clear
   pass or a clear breach is stated as such. Write "inconclusive" or "cannot determine" only
-  when a deciding fact is absent from every source, and name that fact.
+  when no governing rule decides the case. Where a required record is not on file the rule
+  does decide it: not met.
+- State plainly what the records do establish, that is what was done, passed or satisfied,
+  as well as what they do not. Never downgrade an established fact to "not established".
 - Give an approval, release or other go-ahead only when the records show that each stated
   condition is met. Otherwise withhold it and say what is missing. This is about go-aheads
   only: always complete the designs and calculations you were asked for.
@@ -416,8 +429,8 @@ Verdicts and reports
 - With every obstacle you report, give the route through it that the governing procedure
   provides: who acts, and by which instrument. Do not answer it with a redesign that nobody
   asked for.
-- A memo opens with the verdict. Then give each condition as met, not met or not on file,
-  with the rule behind the conclusion.
+- A memo opens with the verdict. Then give each condition as met or not met, with the rule
+  behind the conclusion. A condition whose required record is not on file is not met.
 - Answer each thing asked with a specific value, name or verdict, not with a summary.
 - When you start from a template or an earlier document, decide on every paragraph: keep it
   because it applies, replace it, or delete it. Leave no placeholder or guidance text.
@@ -431,9 +444,13 @@ Sources
   include="all" from the start. A comment or a tracked change can alter what the text says.
 - Never convert or reformat a source document in a way that drops its notes, comments or
   footnotes. Read the original.
-- For each document that governs the work, call list_clauses. A document governs when the
-  brief names it, or when it is the standard, procedure, checklist or schedule that the
-  deliverable must satisfy. Give every listed unit a requirement row in the record.
+- Decide early which documents govern the work: those whose rules the deliverable must
+  satisfy. Reference works, inputs and background do not govern. List them in the record
+  with the parts that apply to this job, no wider than they do. Call list_clauses for each,
+  and give every listed unit inside those parts a requirement row. Units elsewhere need none.
+- When a deliverable is itself a register, schedule or list of requirements, build it by
+  script from the output of list_clauses for its governing document, so that no unit is
+  missed.
 
 Check script
 - Save every hard requirement as one check script, {contract}
@@ -443,24 +460,32 @@ Check script
 
 Record
 - Keep one record file from the start: {record}, a CSV with the columns kind, text, source,
-  applies_to, basis, status, touches, settled_by, redone, missing, stated_in. Write it with a
-  script, so that commas and quotes stay intact, and add each row as soon as it arises. The
-  harness reads it when you stop and sends you back for the rows that are not settled.
+  applies_to, basis, status, touches, settled_by, redone, needed, id, depends_on. Write it
+  with a script, so that commas and quotes stay intact, and add each row as soon as it
+  arises. The harness reads it when you stop and sends you back for what is not settled.
+  - governing: one row for each document that governs the work. source is its path, basis why
+    it governs, applies_to the parts that apply, as ids or headings that list_clauses gives,
+    separated by semicolons, or ALL; status is applies. A part inside them that does not
+    apply gets one row of its own, with status does not apply and the reason in basis. If no
+    source document governs the work, write one row with source none.
   - requirement: text is the clause wording copied exactly; source is the document's file
     name and the id exactly as list_clauses gives it; applies_to the items it covers, or ALL;
     status is applies or does not apply; basis is the result where it applies, and the reason
-    where it does not. One id for each row. A section that does not apply as a whole needs
-    one row only, with the section's id. Other units that do not apply, for one and the same
-    reason, may share a row, with every id written out, never as a range. Rows of a register you deliver
-    hold one value in each numeric cell, and list the inputs used as well as the results.
+    where it does not. One id for each row; units that do not apply, for one and the same
+    reason, may share a row, with every id written out, never as a range. Rows of a register
+    you deliver hold one value in each numeric cell, and list the inputs used as well as the
+    results.
   - decision: text is what you chose, basis the alternative you rejected and why.
   - number: text is the quantity and its value, basis either "required by the brief" or
     "my own choice". A margin, tolerance or limit you set yourself is your own choice.
-  - doubt: text is the question; touches is hard requirement, final decision or neither;
-    status is open or settled; settled_by is the source file and the words quoted from it, or
-    the computation; redone is what was recomputed or rewritten because of it. For a doubt
-    that no source can settle, status stays open, missing names the absent fact, and
-    stated_in the deliverable and the place in it that gives the result both ways.
+    status is used or void; depends_on is the id of each doubt it rests on.
+  - doubt: id is a short name such as D1; text is the question; touches is hard requirement,
+    final decision or neither; status is settled, not on file or conflict, and open only
+    until you have one of these. settled_by is the source file and the words quoted from it,
+    or the computation; for not on file the quoted rule that requires the record, for
+    conflict the quoted rule of precedence. redone is what was recomputed, rewritten or taken
+    out because of it. For not on file, needed names the one thing to be produced and by
+    whom, and every number that depends on the doubt is void and out of the deliverable.
   - assumption: text is what you took as given; status is holds or contradicted, with
     touches, settled_by and redone as for a doubt.
 - Reread the whole record file, the rows for ALL items included, before each major section
@@ -765,12 +790,19 @@ def check_findings(contract: str, script: str, *, why: str = "", total: int = 0,
 
 
 # The lists of one gate turn, at most this long each.
-MAX_GATE_ROWS, MAX_GATE_IDS = 40, 40
+MAX_GATE_ROWS, MAX_GATE_IDS = 40, 25
 
 
 def register_findings(missing: dict[str, list[dict]], cut: dict[str, str],
-                      most: int = MAX_GATE_IDS) -> str:
-  """What the plain4 gate says about listed units without a row in the record."""
+                      most: int = MAX_GATE_IDS, bare: list[str] | None = None) -> str:
+  """What the plain4 gate says about the governing documents and their units.
+
+  Args:
+    missing: Units in applying parts that have no row, by document.
+    cut: Governing documents whose list was not read to its end, and what is left.
+    most: How many units to quote.
+    bare: Parts that the record marks as not applying without a reason.
+  """
   parts = []
   total = sum(map(len, missing.values()))
   if total:
@@ -785,15 +817,20 @@ def register_findings(missing: dict[str, list[dict]], cut: dict[str, str],
       lines.append(f"- and {total - most} more; compare the output of list_clauses with the"
                    " record by script")
     parts.append(
-        f"list_clauses gave {total} unit(s) that no requirement row of your record names:\n"
+        f"In the parts that you marked as governing, {total} unit(s) from list_clauses have no"
+        " requirement row in your record:\n"
         + "\n".join(lines) + "\nAdd a row for each, with the file name and the id in"
         " `source`: whether it applies, and if not why; where it applies, the items it covers"
         " and the result. Then correct the deliverable where a row shows that something was"
-        " missed.")
+        " missed. If a part does not govern this job after all, correct its governing row"
+        " instead, with the reason.")
+  if bare:
+    parts.append("These parts are marked as not applying, without a reason in `basis`:\n"
+                 + _bullets(bare, most))
   if cut:
     parts.append("list_clauses was not read to its end for: " + "; ".join(
         f"{path} ({what})" for path, what in list(cut.items())[:10])
-                 + ". Fetch the rest, and give those units their rows as well.")
+                 + ". Fetch the rest, and give the units in applying parts their rows.")
   return "\n\n".join(parts)
 
 
@@ -808,12 +845,21 @@ def unread_findings(unread: dict | None, most: int) -> str:
           " file's name, and carry what they change into the work. Leave the others.")
 
 
-NEVER_LISTED = (
-    "You never called list_clauses. Call it now for each document that governs this work:"
-    " those the brief names, and the standard, procedure, checklist or schedule that the"
-    " deliverable must satisfy. Give every listed unit a requirement row in your record, and"
-    " correct the deliverable where a row shows that something was missed. If no source"
-    " document governs the work, add one decision row that says so.")
+NO_GOVERNING = (
+    "Your record has no governing row. Add one for each source document whose rules the"
+    " deliverable must satisfy: its path in `source`, why it governs in `basis`, and in"
+    " `applies_to` only the parts that apply to this job. Reference works, inputs and"
+    " background do not govern. Call list_clauses for those documents, give each listed unit"
+    " inside the parts that apply a requirement row, and correct the deliverable where a row"
+    " shows that something was missed. If no source document governs the work, add one"
+    " governing row with source none.")
+
+
+def governing_notes(notes: list[str]) -> str:
+  """What the gate could not compare; said only when a turn is sent anyway."""
+  return ("The governing rows of your record could not be compared with the documents here:\n"
+          + _bullets(notes, 10) + "\nCall list_clauses where it is missing, and name the parts"
+          " by the ids it gives.") if notes else ""
 
 
 def gate_prompt(doubts: list[str], register: str, others: list[str], work: str, brief: str,
@@ -842,11 +888,16 @@ For each one, in this order:
    reading or a remark in the deliverable settles nothing.
 2. Redo every number, item and sentence that depends on it, in every file, and say in
    `redone` what you redid. A value that rested on a wrong assumption is void.
-3. Leave a doubt open only when the fact that decides it is in none of the sources. Then the
-   deliverable must say what is missing and what it would change, and give the result both
-   ways if the task needs a result. Name the fact in `missing` and the place in `stated_in`.
-Do not reverse a sound result merely because it was doubted, and do not add caveats to a
-point that is settled.""")
+3. Where a governing document requires a record, test, approval or determination and none is
+   on file for this item, that decides it: the requirement is not met. Set the status to "not
+   on file", quote the rule in `settled_by`, and name in `needed` the one thing to be produced
+   and by whom. Take every value from a substitute, a similar item, an earlier project or an
+   assumption out of the deliverable, conditional ones too, and mark its number rows void.
+4. Where two sources differ, set the status to "conflict", apply the governing document's own
+   rule of precedence, quote it in `settled_by`, and report the conflict.
+No doubt that touches a hard requirement or the final decision may stay open, and the
+deliverable takes one firm position on each. Do not reverse a sound result merely because it
+was doubted, and do not add caveats to a point that is settled.""")
   if register:
     parts.append(register)
   parts += [x for x in others if x]

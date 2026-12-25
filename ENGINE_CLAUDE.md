@@ -77,19 +77,25 @@ As `plain3`, with these differences:
 
 - No finish review. After the work, and after a reread turn, `doubts.py` reads the doubt and
   assumption rows of `/tmp/ple/record.csv` (extra columns `touches`, `settled_by`, `redone`,
-  `missing`, `stated_in`). A row blocks the finish when a doubt is open, when one that matters
-  is settled by nothing or by an assumption without a source, or when a contradicted assumption
-  has an empty `redone`. An open doubt passes when `missing` and `stated_in` are filled in.
+  `needed`, `id`, `depends_on`). A doubt that touches a hard requirement or the final decision
+  must have the status `settled` (with a source or a computation), `not on file` (with the
+  quoted rule, `needed` and `redone`, and no number that depends on it still in use) or
+  `conflict` (with the quoted rule of precedence). An open one blocks the finish, as does a
+  contradicted assumption with an empty `redone` or a number with a conditional status. A
+  doubt that touches neither may stay open.
 - `list_clauses` (`register.py`) lists a document's numbered clauses, headings, list items and
-  labelled rows. A listed id that no requirement row names blocks the finish. When the tool was
-  never called although there are source documents, the agent is told once.
-- The gate turn quotes these points, at most 40 of each kind. The first one also carries the
+  labelled rows. The record's `governing` rows name the documents that govern the work and the
+  parts that apply. Only a listed id inside such a part blocks the finish when no requirement
+  row names it. When there is no governing row although there are source documents, the agent
+  is asked once.
+- The gate turn quotes at most 40 rows and 25 ids. The first one also carries the
   findings of the check script and of `lint.py` and the unread sources, which do not cause a
   gate turn on their own. When its changes are undone, the record is put back with the files.
   Log: `gate:`.
 - Reads end with a count of what the text leaves out (`dropped.py`), and `include` shows it in
   place. A file counts as shown only when that was fetched too. The switch for the tools is
   `TASK_WHOLE=1`, beside `TASK_PAGED=1`.
+- Possible exemptions in the check script are quoted only in a turn that has another reason.
 - A floating-point epsilon of at most 1e-6 in the check script is not quoted as an exemption.
 - Most turns with the defaults: 1 work, 2 reread, 2 gate, 1 repair, 2 file returns.
 

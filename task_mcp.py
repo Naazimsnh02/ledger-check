@@ -294,8 +294,9 @@ CLAUSE_TOOL = {
     "description": (
         "List, by code, every clause, heading, list item and labelled table or sheet row of"
         " a source document (.docx, .pdf, .xlsx, .xls, .csv, .md, .txt), each with its id,"
-        " place and first words. Use it for every document that governs the work, and give"
-        " each listed id a requirement row in your record."
+        " place and first words. Use it for a document that governs the work: each"
+        " listed id inside the parts that apply needs a requirement row in your record. Use"
+        " it too to build a register, schedule or list of requirements from its document."
     ),
     "inputSchema": _schema(
         {

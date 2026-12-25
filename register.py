@@ -2,9 +2,10 @@
 
 `units_of` lists, by code, what a document numbers or labels: clauses and headings,
 list items, table rows by their first column, sheet rows by their id column. The
-agent gets the list from its `list_clauses` tool and gives every unit a row in its
-record. `missing` then compares the two, so that a register built by hand cannot
-lose a row unnoticed. Nothing here knows what a document is about.
+agent gets the list from its `list_clauses` tool. Its record names the documents that
+govern the work and which parts of them apply; `demands` takes from the lists the units
+inside those parts, and `missing` finds the ones without a requirement row. No other
+document is asked about. Nothing here knows what a document is about.
 """
 
 from __future__ import annotations
@@ -398,8 +399,9 @@ def units_of(name: str, data: bytes) -> tuple[list[Unit], list[str]]:
 def page(path: str, units: list[Unit], notes: list[str], offset: int = 1) -> tuple[str, int]:
   """The list from unit `offset` on, in one tool result, and the last one shown."""
   most = sum(not u.group for u in units)
-  head = (f"{path}: {len(units)} units, {most} of them need a row in your record (a group"
-          " only holds others)." + "".join(f"\n({x})" for x in notes[:12])
+  head = (f"{path}: {len(units)} units, {most} besides the groups, which only hold others."
+          " In a governing document, those inside the parts that apply need a row in your"
+          " record." + "".join(f"\n({x})" for x in notes[:12])
           + "\nid | kind | place | text")
   room, lines, end = taskbridge.PAGE_TEXT - len(head) - 500 - len(path), [], offset - 1
   for unit in units[offset - 1 :]:
@@ -445,7 +447,8 @@ def routes(checks: gate.Gate, reads: Any) -> dict[str, Any]:
       await installed.log(checks.session, f"list_clauses {path}: failed: {exc}"[:500])
       return {"ok": False, "error": f"{path}: {exc}"[:500]}
     if not reads.paused:
-      reads.clauses(path, [{"id": u.id, "text": u.text[:80], **({"group": 1} if u.group else {})}
+      reads.clauses(path, [{"id": u.id, "text": u.text[:80], **({"group": 1} if u.group else {}),
+                            **({"depth": u.depth} if u.depth else {})}
                            for u in units], offset, end)
       await reads.save()
     await installed.log(checks.session, f"list_clauses {path}: {len(units)} unit(s),"
@@ -460,13 +463,135 @@ def routes(checks: gate.Gate, reads: Any) -> dict[str, Any]:
 _NOT = re.compile(r"\b(?:does not apply|do not apply|not applicable|n/?a|not relevant)\b", re.I)
 
 
+_ALL = re.compile(r"(?:all|whole|entire|everything|\*)(?:\s+(?:of\s+)?(?:it|the|its|parts?"
+                  r"|clauses?|sections?|units?|items?|rows?|document))*[\s.]*", re.I)
+_PART_ID = re.compile(rf"(?:{_NUMBER}|(?:Annex|Appendix|Part|Schedule|Section)\s+[A-Z]\b)"
+                      r"(?:\s*\((?:[a-z]{1,2}|[ivx]{1,5}|\d{1,2})\))*", re.I)
+
+
+def _within(units: list[dict[str, Any]], part: str) -> set[int]:
+  """The positions of the units that a part of the document holds, itself included."""
+  keys, out = [_norm(u["id"]) for u in units], set()
+
+  def under(name: str) -> None:
+    for i, key in enumerate(keys):
+      if key == name:
+        out.add(i)
+        depth = units[i].get("depth")
+        for j in range(i + 1, len(units)) if depth else ():
+          if 0 < units[j].get("depth", 0) <= depth:
+            break
+          out.add(j)
+      elif key.startswith(name) and key[len(name)] in ".- ":
+        out.add(i)
+
+  found = _PART_ID.match(part.strip())
+  names = [_norm(part), _norm(found[0]) if found else ""]
+  for name in dict.fromkeys(n for n in names if n):
+    under(name)
+    # "Part 3" holds 3.1, and "Annex B" holds B.1
+    bare = re.fullmatch(r"(?:part|chapter|division) (\d+)|(?:part|annex|appendix) ([a-z])", name)
+    if bare:
+      under(bare[1] or bare[2])
+    if out:
+      return out
+  title = _flat(part)
+  if len(title) > 5:
+    for unit in units:
+      if _flat(unit.get("text", "")).startswith(title):
+        under(_norm(unit["id"]))
+  above = _norm(found[0]) if found else ""
+  while not out and re.search(r"[. ]", above):
+    # a part finer than the list: the unit that holds it
+    above = re.sub(r"[. ][^. ]*$", "", above)
+    out.update(i for i, key in enumerate(keys) if key == above)
+  return out
+
+
+def _named_in(source: str, paths: Any) -> list[str]:
+  """The documents that a cell names: by path, else by file name, else without ending."""
+  low = _flat(source)
+  for name in (lambda p: p, posixpath.basename,
+               lambda p: posixpath.splitext(posixpath.basename(p))[0]):
+    hits = [p for p in paths if re.search(
+        rf"(?<![\w.\-]){re.escape(_flat(name(p)))}(?![\w\-]|\.\w)", low)]
+    if hits:
+      return hits
+  return []
+
+
+@dataclasses.dataclass
+class Demands:
+  """What the governing rows of the record ask of its requirement rows."""
+
+  named: int  # governing rows, one that says "none" included
+  wanted: dict[str, dict[str, Any]]  # the units that need a row, by document
+  whole: set[str]  # documents of which a part was not found, or that apply as a whole
+  bare: list[str]  # parts said not to apply, without a reason
+  notes: list[str]  # what keeps the comparison from being made
+
+
+def demands(listed: dict[str, dict[str, Any]], rows: list[dict[str, str]]) -> Demands:
+  """The units inside the parts that the record's governing rows mark as applying.
+
+  A governing row has the document in `source`, the parts in `applies_to` and the reason
+  in `basis`. Where parts lie inside each other, the smaller one decides.
+
+  Args:
+    listed: As for `missing`.
+    rows: The record's rows.
+  """
+  mine = [r for r in rows if r.get("kind", "").lower().startswith("govern")]
+  out = Demands(len(mine), {}, set(), [], [])
+  marks: dict[str, list[tuple[set[int], bool]]] = {}
+  for row in mine:
+    source, parts = row.get("source", ""), row.get("applies_to", "").strip()
+    applies = not _NOT.search(row.get("status", ""))
+    if not applies and not re.search(r"\w", row.get("basis", "")):
+      out.bare.append(f"{source}: {parts or 'ALL'}")
+    if not applies and (not parts or _ALL.fullmatch(parts)):
+      continue
+    paths = _named_in(source, listed)
+    if not paths:
+      if applies and re.search(r"\.\w{2,4}\b", source):
+        out.notes.append(f"{source}: list_clauses was not called for it")
+      continue
+    if not parts:
+      out.notes.append(f"{source}: `applies_to` does not say which parts apply")
+      continue
+    for path in paths:
+      units = listed[path]["units"]
+      if _ALL.fullmatch(parts):
+        marks.setdefault(path, []).append((set(range(len(units))), True))
+        out.whole.add(path)
+        continue
+      # a heading may itself hold a comma or an "and"
+      one = any(_flat(parts) in (_flat(u["id"]), _flat(u.get("text", ""))) for u in units)
+      for part in [parts] if one else re.split(r"[;,&\n]|\band\b", parts):
+        if not re.search(r"\w", part):
+          continue
+        held = _within(units, part)
+        if held:
+          marks.setdefault(path, []).append((held, applies))
+        elif applies:
+          out.whole.add(path)
+          out.notes.append(f"{path}: no listed unit is called \"{part.strip()[:60]}\"")
+  for path, held in marks.items():
+    units = [u for i, u in enumerate(listed[path]["units"]) if any(
+        yes for _, yes in sorted((m for m in held if i in m[0]),
+                                 key=lambda m: (len(m[0]), not m[1]))[:1])]
+    if units:
+      out.wanted[path] = {**listed[path], "units": units}
+  return out
+
+
 def _holds(text: str, key: str) -> bool:
   """Whether `text`, normalised, names the unit `key` and not a part of a longer id."""
   return re.search(rf"(?<![\w.\-]){re.escape(key)}(?![\w]|[.\-]\w)", text) is not None
 
 
 def missing(listed: dict[str, dict[str, Any]], rows: list[dict[str, str]],
-            ) -> dict[str, list[dict[str, Any]]]:
+            wanted: dict[str, dict[str, Any]] | None = None) -> dict[str, list[dict[str, Any]]]:
   """The units that have no requirement row in the record, by document.
 
   A row counts for a unit when its source or text names the unit's id. When the row
@@ -476,6 +601,7 @@ def missing(listed: dict[str, dict[str, Any]], rows: list[dict[str, str]],
   Args:
     listed: For each document, `units` and `seen` as `sources.Reads.clauses` keeps them.
     rows: The record's rows.
+    wanted: The units that need a row, as `demands` gives them; all of them if None.
   """
   needs = [r for r in rows if re.match(r"req|clause", r.get("kind", "").lower())]
   names = {path: {_flat(posixpath.basename(path)),
@@ -488,7 +614,7 @@ def missing(listed: dict[str, dict[str, Any]], rows: list[dict[str, str]],
         {p for p, both in names.items() if any(n in low for n in both)},
         bool(_NOT.search(" ".join(row.get(k, "") for k in ("status", "applies_to", "basis"))))))
   out = {}
-  for path, held in listed.items():
+  for path, held in (listed if wanted is None else wanted).items():
     mine = [t for t in texts if not t[2] or path in t[2]]
     # the document's own name must not stand for a number that it happens to hold
     strip = lambda text, p=path: re.sub("|".join(
