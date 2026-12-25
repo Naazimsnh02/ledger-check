@@ -241,8 +241,8 @@ class Replay:
 
   def install(self, serve: Any) -> Any:
     """Puts the replay's parts into `serve`; returns the handler for one task."""
-    if serve.engine() != "claude" or serve.flow.flow_mode() not in ("plain3", "plain4"):
-      raise ValueError("a replay needs PLE_ENGINE=claude and PLE_FLOW=plain3 or plain4")
+    if serve.engine() != "claude" or serve.flow.flow_mode() not in ("plain3", "plain4", "plain5"):
+      raise ValueError("a replay needs PLE_ENGINE=claude and PLE_FLOW=plain3, plain4 or plain5")
     replay, solve, launch = self, serve.solve, serve.launch
 
     @contextlib.asynccontextmanager
