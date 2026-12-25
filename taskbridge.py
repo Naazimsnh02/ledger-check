@@ -1055,6 +1055,7 @@ class Relay:
     self._server = None
     self.max_mcp_text = mcp_max_text(max_mcp_text)
     self.paged = False  # plain3: app results end with a marker, the rest is kept
+    self.note = None  # plain3: async (app, params, result) -> a line to add, or ""
     self._kept = 0
     self.feedback = None
     self.direct_servers = set()
@@ -1334,7 +1335,46 @@ class Relay:
         resp_body = await self._page(resp_body, ct, feedback, str(server["name"]))
       else:
         resp_body = truncate_mcp_http_body(resp_body, ct, self.max_mcp_text, feedback)
+    if self.note and method == "POST" and reply["status"] < 400 and _is_tools_call(body):
+      raw = any(k.lower() == RAW_HEADER for k in headers)
+      resp_body = await self._noted(
+          str(server["name"]), body, reply["body"], resp_body, raw)
     return reply["status"], back, resp_body
+
+  async def _noted(self, name: str, asked: bytes, whole: bytes, body: bytes,
+                   first: bool) -> bytes:
+    """Adds what `self.note` says about a tool's result as a text block of its own.
+
+    Args:
+      name: The app.
+      asked: The request.
+      whole: The app's answer as it came, for `self.note` to read.
+      body: The answer as the agent will get it.
+      first: Puts the line before the text, where paging later cannot cut it off.
+    """
+    try:
+      params = json.loads(asked).get("params") or {}
+      results = [m["result"] for m in MCPClient.messages(whole.decode("utf-8", "replace"))
+                 if isinstance(m.get("result"), dict)]
+      line = await self.note(name, params, results[-1]) if results else ""
+      if not line:
+        return body
+      block = {"type": "text", "text": line}
+
+      def add(result: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        content = result.get("content")
+        if not isinstance(content, list):
+          return result, False
+        return {**result, "content": [block, *content] if first else [*content, block]}, True
+
+      return truncate_mcp_http_body(body, "", 1, None, add)
+    except Cancelled:
+      raise
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      # the agent's own call has succeeded and must not suffer from this
+      await self.session.log(f"apps: no counts for a record of {name}"
+                             f" ({type(exc).__name__}: {exc})"[:300])
+      return body
 
   async def _page(self, body: bytes, ct: str, feedback: Any, name: str) -> bytes:
     """Shortens an app's result and keeps the whole text in the container."""

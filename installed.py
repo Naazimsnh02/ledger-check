@@ -204,11 +204,12 @@ def _named(label: str, names: tuple[str, ...] | list[str]) -> str:
   return label if list(names) == [label] else f"{label} ({', '.join(names)})"
 
 
-def agent_text(found: Found) -> str:
+def agent_text(found: Found, cad: bool = True) -> str:
   """Returns the lines that tell the agent what its container has.
 
   Args:
     found: What the probe found.
+    cad: Whether the agent has the `inspect_cad` tool.
 
   Returns:
     A few lines for the system prompt.
@@ -256,8 +257,11 @@ def agent_text(found: Found) -> str:
   lines.append(
       "It has no internet, so nothing else can be installed. Your own tools"
       " work whatever is installed: read_document (PDF, Word, Excel,"
-      " PowerPoint, email), view (PDF pages and images, zoomed in) and"
-      " inspect_cad (DXF, IFC, FreeCAD). Python's standard library (zipfile,"
+      " PowerPoint, email)" + (
+          ", view (PDF pages and images, zoomed in) and"
+          " inspect_cad (DXF, IFC, FreeCAD)" if cad else
+          " and view (PDF pages and images, zoomed in)")
+      + ". Python's standard library (zipfile,"
       " csv, json, xml) reads many formats too."
   )
   return "\n".join(lines)
@@ -283,13 +287,14 @@ async def log(session: taskbridge.Session, text: str, limit: int = 2000) -> None
   await session.log(line)
 
 
-async def describe(session: taskbridge.Session) -> str:
+async def describe(session: taskbridge.Session, cad: bool = True) -> str:
   """Checks what the task's container has, logs it and returns the agent text.
 
   A failed check is logged and costs the agent nothing but this text.
 
   Args:
     session: Active task session.
+    cad: Whether the agent has the `inspect_cad` tool.
 
   Returns:
     `agent_text` of what was found, or "" when the check failed.
@@ -312,7 +317,7 @@ async def describe(session: taskbridge.Session) -> str:
     )
     return ""
   await log(session, f"installed: {summary(found)}")
-  return agent_text(found)
+  return agent_text(found, cad)
 
 
 def bash_output(event: dict[str, Any]) -> str:

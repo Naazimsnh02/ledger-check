@@ -11,6 +11,11 @@ engine and `submission.yaml` is not touched.
 | `PLE_ENGINE` | `agy` | `agy` or `claude`; any other value is refused |
 | `PLE_FLOW` | `v2` | `v2` (all stages), `plain` (one work turn, then the file check with at most 2 returns), `plain2` (`plain` with extra working rules and one finish review before the file check) or `plain3` (`plain2` with the additions below); both engines |
 | `PLE_REVIEW` | on | `0` leaves the finish review out of `plain2` and `plain3` |
+| `PLE_REVIEWER` | off | `plain3`: `1` adds a reviewer in a new conversation after the repairs |
+| `PLE_REVIEW2` | off | `plain3`: `1` adds a second finish review when checks still fail after the first |
+| `PLE_MAX_REPAIRS` | `3` | `plain3`: most turns sent because the agent's check script fails |
+| `PLE_MAX_FILE_RETURNS` | `2` | `plain3`: most turns sent because a deliverable is missing or broken |
+| `PLE_MAX_COMPACT_TURNS` | `2` | `plain3`: most reread turns after compactions |
 | `PLE_LOG_READ_CHARS` | `20000` | characters of each file or document read that reach the log. The evaluator's own record stops at 20,000; above that the rest goes out as `read <path>: characters a-b` log lines. The run log is bounded, so a very high value can push other lines out |
 | `CLAUDE_BIN` | `/opt/harness/bin/claude` | the CLI |
 | `CLAUDE_MODEL` | `claude-opus-5-5` | `--model` |
@@ -28,10 +33,31 @@ engine and `submission.yaml` is not touched.
   <call>]`. The switch for the tools is `TASK_PAGED=1`, set in the bridge's environment.
   An app server that the CLI calls directly keeps its `structuredContent` whole.
 - `sources.py` notes what `read_file`, `read_document` and `view` delivered of each source
-  file (`/tmp/ple/reads.json`). The review starts with what was never shown. Reads by shell
-  commands are not tracked.
+  file (`/tmp/ple/reads.json`), and what a shell command plainly printed (`shellreads.py`).
+  The review starts with what was never shown: files the task names first, then those that
+  look as if they govern, then the largest gaps. What a script reads is not tracked.
 - The agent keeps `/tmp/ple/record.csv`; the task's text is in `/tmp/ple/brief.md`. Log
   lines: `sources:`, `record:`, `compaction:`.
+- Check script (`checks.py`): the agent writes `/tmp/ple/checks.py`, which tests every hard
+  requirement on the saved files, prints `FAIL | item | requirement | found` lines and ends
+  with `CHECKS: <n> run, <m> failed`. The harness runs it (at most 300 s) after the work and
+  after each later turn that changed the files or the script. While it fails, the agent is
+  sent back. A turn after which more checks fail, or a file no longer opens, is undone. A
+  changed script is compared with its earlier version on the same files. Lines that look
+  like exemptions are quoted back once. A missing script never blocks delivery. Log:
+  `checks:`.
+- First prompt: the installed tools, and what the apps hold (`apps.py`, read-only calls, at
+  most 120 s and 200 calls; the whole list is in `/tmp/ple/apps.txt`). A record read through
+  the relay gets a line with its comment and attachment counts. Log: `apps:`.
+- The review also gets possible defects found by `lint.py`. Log: `lint:`.
+- A deliverable that exists only in a temporary folder is a file problem.
+- `PLE_REVIEWER=1`: the reviewer gets the brief, the sources and the deliverables. The
+  agent's files in `/tmp/ple` are moved away meanwhile, `write_file` and app tools that
+  change something are refused, and its edits by shell are undone. Its findings
+  (`/tmp/ple/findings.md`) go to the agent, whose changes the check script judges. It needs
+  a deliverable on disk. Log: `reviewer:`.
+- `cost:` lines give the CLI's list-price estimate for each run and the task so far.
+- Most turns with the defaults: 1 work, 2 reread, 1 review, 3 repair, 2 file returns.
 - A `system` event with subtype `compact_boundary` in the stream counts as a compaction.
   After that turn, a turn in the same session has the agent reread its record (at most 2 per
   task). `agy` has no known event for this, so nothing is detected there.

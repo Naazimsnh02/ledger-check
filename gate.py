@@ -28,6 +28,7 @@ import sys
 import time
 from typing import Any
 
+import apps
 import deliverables
 import taskbridge
 
@@ -534,10 +535,38 @@ class GateRelay(taskbridge.Relay):
     super().__init__(session)
     self.gate = gate
     self.routes = routes or {}
+    # While set, the agent's tools may write in this folder only, and app tools
+    # that change something are refused (the reviewer of plain3).
+    self.write_only_in = ""
+
+  def refused(self, route: str, body: bytes) -> bytes | None:
+    """The answer to a request that a reviewer may not make, or None."""
+    try:
+      asked = json.loads(body or b"{}")
+    except ValueError:
+      return None
+    why = "You are the reviewer: you may write only in " + self.write_only_in
+    if route == "write_file" and isinstance(asked, dict):
+      path = posixpath.normpath(posixpath.join(
+          self.session.workdir or "/", str(asked.get("path") or "")))
+      if not path.startswith(self.write_only_in + "/"):
+        return json.dumps({"ok": False, "error": why}).encode()
+    if route.startswith("mcp/") and isinstance(asked, dict) and (
+        asked.get("method") == "tools/call"):
+      params = asked.get("params")
+      if not apps.reads_only(params if isinstance(params, dict) else {}):
+        return json.dumps({"jsonrpc": "2.0", "id": asked.get("id"), "result": {
+            "isError": True, "content": [{"type": "text", "text": (
+                why + ", and change nothing in an app")}]}}).encode()
+    return None
 
   async def _route(self, method, path, query, headers, body):
     prefix = f"/{self.token}/"
     route = path[len(prefix) :] if path.startswith(prefix) else ""
+    if self.write_only_in and method == "POST":
+      refusal = self.refused(route, body)
+      if refusal is not None:
+        return 200, {"Content-Type": "application/json"}, refusal
     handler = self.routes.get(route)
     if handler is None and not route.startswith("gate/"):
       return await super()._route(method, path, query, headers, body)

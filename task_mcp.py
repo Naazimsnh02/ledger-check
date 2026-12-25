@@ -488,9 +488,10 @@ def shell(command: str, timeout_sec: int = 600) -> list[dict[str, Any]]:
   size = header.removeprefix(marker)
   if PAGED:
     known = header.startswith(marker) and size.isdigit() and len(size) < 20
-    return text(status + "\n" + (
-        shell_page(body, int(size), path) if known else
-        shell_page(output, None, path, lost=bool(r.get("truncated")))))
+    page = (shell_page(body, int(size), path) if known else
+            shell_page(output, None, path, lost=bool(r.get("truncated"))))
+    seen("", shell=command, cut=timed or "\n[SHORTENED: " in page[-1000:])
+    return text(status + "\n" + page)
   if header.startswith(marker) and size.isdigit() and len(size) < 20:
     if int(size) > SHELL_PREVIEW or timed:
       label = "partial capture" if timed else "saved"

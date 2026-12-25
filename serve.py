@@ -50,6 +50,7 @@ import tempfile
 import time
 from typing import Any
 
+import apps
 import claude_cli
 import documents
 import flow
@@ -1075,20 +1076,23 @@ async def solve(session: taskbridge.Session) -> str:
   tools = collections.Counter()
   used = 0
   checks = gate.Gate(session)
-  compactions = 0  # of the main conversation (plain3)
+  compactions = turns = 0  # compactions of the main conversation (plain3)
+  spent, costs = 0.0, {}  # dollars, in all and by conversation (plain3)
   paged = flow.flow_mode() == "plain3"
   reads = sources.Reads(session, checks, flow.WORK_DIR) if paged else None
+  office = apps.Apps(session) if paged else None
   routes = {**documents.routes(checks, reads), **views.routes(checks, reads),
             **(reads.routes() if reads else {})}
   async with work_home() as home:
     async with gate.GateRelay(session, checks, routes) as relay:
       relay.paged = paged
+      relay.note = office.note if office else None
       await configure(session, relay, home)
       conversations: dict[str, str | None] = {}
 
       async def turn(
           prompt: str, thread: str = "main", budget_sec: float | None = None
-      ) -> None:
+      ) -> str:
         """Sends one prompt to agy and waits until it stops.
 
         A run that stalled, lost its connection before answering, or was
@@ -1099,13 +1103,19 @@ async def solve(session: taskbridge.Session) -> str:
           thread: Turns with the same name share one agy conversation;
             another name starts a fresh one.
           budget_sec: agy is stopped once the turn has run this long.
+
+        Returns:
+          The text the agent ended with, which is all there is of a
+          conversation that does not answer the task.
         """
-        nonlocal count, used, exhausted, compactions
+        nonlocal count, used, exhausted, compactions, turns, spent
+        turns += 1
+        said = ""
         if exhausted:
           await session.log(f"{name}: turn not started, quota exhausted: {exhausted}")
           if not session.final_message:
             raise RuntimeError(f"{name} quota exhausted: {exhausted}")
-          return
+          return said
         conversation = conversations.get(thread)
         first_prompt = prompt
         kept = session.final_message or ""
@@ -1164,6 +1174,18 @@ async def solve(session: taskbridge.Session) -> str:
           tools.update(run["tools"])
           await session.log(run_line(index, run, name) + f" exit={done.code}"
                             + (f" stderr={run['stderr']}" if run["stderr"] else ""))
+          said = (run["response"] or "").strip() or (
+              run["texts"][-1] if run["texts"] else said)
+          cost = run.get("total_cost_usd")
+          if paged and cost is not None:
+            # the CLI's figure covers the whole conversation so far
+            talk = run["conversation"] or conversation
+            step = cost - costs.get(talk, 0.0)
+            step = step if step >= 0 else cost
+            costs[talk] = cost
+            spent += step
+            await session.log(f"cost: turn {turns} ({thread}), run {index}, ${step:.2f};"
+                              f" task so far ${spent:.2f}")
           if paged and is_main(thread):
             for event in stream.compactions:
               compactions += 1
@@ -1192,7 +1214,7 @@ async def solve(session: taskbridge.Session) -> str:
             conversations[thread] = run["conversation"] or conversation
             if not session.final_message:
               raise RuntimeError(f"{name} quota exhausted: {exhausted}")
-            return
+            return said
           if run["status"] in ("ERROR", "ABNORMAL") and permanent_error(run):
             raise RuntimeError(f"{name} configuration error: {run['error']}")
           conversation = run["conversation"] or conversation
@@ -1237,7 +1259,8 @@ async def solve(session: taskbridge.Session) -> str:
                 instruction=(
                     first_prompt if session.instruction in first_prompt
                     # a repair prompt alone would lose the task itself
-                    else f"{flow.draft_prompt(session.instruction)}\n\n{first_prompt}"
+                    else f"{flow.draft_prompt(session.instruction, session.workdir or '')}"
+                         f"\n\n{first_prompt}"
                 ),
             )
             continue
@@ -1250,9 +1273,13 @@ async def solve(session: taskbridge.Session) -> str:
           await session.log(f"{name} {why}; resuming its conversation in {wait} s")
           await asyncio.sleep(wait)
           prompt = RESUME
+        return said
+
+      def read_only(on: bool) -> None:
+        relay.write_only_in = flow.REVIEWER_DIR if on else ""
 
       await flow.Flow(session, checks, turn, lambda: used, lambda: exhausted,
-                      reads, lambda: compactions).run()
+                      reads, lambda: compactions, office, read_only).run()
   await session.log(f"{name}: {count} run(s), tools {dict(tools)}")
   return session.final_message or NO_ANSWER
 

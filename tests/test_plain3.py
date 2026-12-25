@@ -383,7 +383,7 @@ class Plain3(unittest.TestCase):
   def test_work_then_review(self):
     s, calls = self.go()
     self.assertEqual([c[2] for c in calls], [16000, 12000])
-    for text in (stages.PLAIN2_RULES, "/tmp/ple/record.csv", "/tmp/ple/brief.md",
+    for text in (stages.PLAIN3_BASE, "/tmp/ple/record.csv", "/tmp/ple/brief.md",
                  "footnotes. Read the original", "my own choice", "may be compacted"):
       self.assertIn(text, calls[0][1])
     self.assertEqual(s.files["/tmp/ple/brief.md"], TASK.encode())
@@ -402,7 +402,7 @@ class Plain3(unittest.TestCase):
   def test_rules_only_in_plain3(self):
     for mode in ("v2", "plain", "plain2"):
       for call in run(Session(TASK), good, PLE_FLOW=mode):
-        for text in ("record.csv", "SHORTENED", "compacted"):
+        for text in ("record.csv", "SHORTENED", "compacted", "checks.py", "least cost, add"):
           self.assertNotIn(text, call[1])
 
   def test_a_kept_record(self):
@@ -449,7 +449,7 @@ class Plain3(unittest.TestCase):
     def work(s, n):
       if n == 2:
         del s.files["/app/out/memo.md"]
-    s, calls = self.go(events=[1], work=work, PLE_REVIEW="0")
+    s, calls = self.go(events=[1], work=work, PLE_REVIEW="0", PLE_MAX_REPAIRS="0")
     self.assertEqual(len(calls), 2)
     self.assertIn("/app/out/memo.md", s.files)
     self.assertTrue(any("was lost or broken" in x for x in self.logs(s, "compaction")))

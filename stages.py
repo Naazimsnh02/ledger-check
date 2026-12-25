@@ -327,8 +327,27 @@ PLAIN2_RULES = """\
   because it applies, replace it, or delete it. Leave no placeholder or guidance text.
 - Answer each thing asked with a specific value, name or verdict, not with a summary."""
 
-# Added to PLAIN2_RULES in the plain3 flow.
+_NO_MARGIN = "Add no margin the brief does not ask for."
+# The plain2 rules as plain3 gives them, with the margin rule for its own case only.
+PLAIN3_BASE = PLAIN2_RULES.replace(
+    "choose until a finer step gains nothing. " + _NO_MARGIN,
+    """choose until a finer step gains nothing. For a design scored on least cost, add no
+  margin beyond the brief's, allowing only for rounding to the stated precision.""")
+
+# Added to PLAIN3_BASE in the plain3 flow.
 PLAIN3_RULES = """\
+- Satisfy every hard constraint on every item before you optimise anything. After each
+  change, rerun all checks on the exported files.
+- Justify every component, clause and recommendation you add from a source. Remove what has
+  none.
+- A memo opens with the verdict. Then give each condition as met, not met or not on file,
+  with the rule behind the conclusion.
+- Sort your doubts: first those that touch a hard requirement or the final decision. Settle
+  those before any other.
+- Save every hard requirement as one check script, {contract}
+  Write it before you optimise and complete it as you find requirements. The harness runs it
+  itself when you stop. While it reports a failure the job is not finished: change the
+  deliverable, not the check.
 - When a tool result ends with a line that says it was SHORTENED, fetch the rest with the
   call it gives before you rely on that source.
 - Never convert or reformat a source document in a way that drops its notes, comments or
@@ -439,11 +458,12 @@ Stop when the file is saved."""
 
 def review_prompt(work: str, problems: list[str], minutes: int | None,
                   sources: str = "", record: str = "",
-                  brief: str = "") -> str:
+                  brief: str = "", findings: str = "") -> str:
   """The finish review of the plain2 flow, sent to the conversation that did the work.
 
-  The plain3 flow adds `sources` (step 0), `record` (step 3) and `brief`, the saved
-  text of the task, which a compacted conversation no longer starts with.
+  The plain3 flow adds `sources` (step 0), `record` (step 3), `brief`, the saved text
+  of the task, which a compacted conversation no longer starts with, and `findings`:
+  what the check script and the text checks found.
   """
   found = ("\n\nThe harness opened the output files and found these problems; fix them as"
            " well:\n" + "\n".join(f"- {p}" for p in problems)) if problems else ""
@@ -472,7 +492,7 @@ Read the task again{f", in {brief}" if brief else " from the start of this conve
 Protect what is already saved. Never replace a complete, valid file with an incomplete one:
 write the new version beside it under {work}/, open and check it, then move it into place. Do not
 delete or rename an output file. If nothing needs changing, leave the files as they are.
-The review table is your working record and not a deliverable.{found}
+The review table is your working record and not a deliverable.{found}{findings}
 
 End with the complete final answer to the task, in the form the task asks for, as if the
 earlier one had not been sent. Do not describe this review in it."""
@@ -480,8 +500,10 @@ earlier one had not been sent. Do not describe this review in it."""
 
 def sources_step(work: str, unread: dict | None, most: int) -> str:
   """Step 0 of the plain3 review: source files that were not shown in full."""
-  note = ("Only what the read_file, read_document and view tools returned is counted. What"
-          " you read with shell commands such as cat, grep or a script is not tracked.")
+  note = ("Files that the brief names come first, then those that look as if they govern"
+          " the work, then the rest. Counted is what read_file, read_document and view"
+          " returned and what a shell command plainly printed. What your scripts read is"
+          " not tracked.")
   if unread is None:
     return ("0. Unread sources. The harness could not list the source files. List them"
             " yourself, and read every one, or part of one, that you have not read in full."
@@ -505,7 +527,7 @@ def sources_step(work: str, unread: dict | None, most: int) -> str:
 {listed}
    {note}
    Read each one now, in the original and to the end, and carry what it changes into the
-   work. Where one does not apply, or you did read all of it with shell commands, say so in
+   work. Where one does not apply, or you did read all of it with a script, say so in
    {work}/review.csv: one row with its path as source, result NOT APPLICABLE or READ, and
    the reason as basis.
 """
@@ -579,6 +601,142 @@ earlier one had not been sent. Do not describe this check in it.
 The task, unchanged:
 
 {instruction}"""
+
+
+PROTECT = """\
+Protect what is already saved. Never replace a complete, valid file with an incomplete one:
+write the new version beside it under {work}/, open and check it, then move it into place. Do
+not delete or rename an output file."""
+
+FINAL = """\
+End with the complete final answer to the task, in the form the task asks for, as if the
+earlier one had not been sent. Do not describe this step in it."""
+
+
+def _bullets(lines: list[str], most: int) -> str:
+  text = "\n".join(f"- {x}" for x in lines[:most])
+  return text + (f"\n- and {len(lines) - most} more" if len(lines) > most else "")
+
+
+def check_findings(contract: str, script: str, *, why: str = "", total: int = 0,
+                   failed: int = 0, lines: list[str] = (), removed: list[str] = (),
+                   scan: list[str] = (), undone: str = "", most: int = 30) -> str:
+  """What the harness found when it ran the check script; "" when there is nothing."""
+  parts = []
+  if undone:
+    parts.append(undone)
+  if why:
+    parts.append(f"The harness could not use your check script: {why}. Write or repair it,"
+                 f" run it, and correct every failure it finds. It is {contract}")
+  if failed:
+    parts.append(
+        f"The job is not finished. The harness ran {script} on the saved files:"
+        f" {failed} of {total} checks failed.\n{_bullets(list(lines), most)}\n"
+        "Change the deliverables until every check passes on every item. Do this before"
+        " anything else, and take it before cost or any other objective. When a small change"
+        " does not help, rework the design for the items concerned. Change a check only when"
+        " its wording is not the source's, and quote the source's sentence beside it.")
+  if removed:
+    parts.append(
+        "Your check script changed, and it seems to test less than before:\n"
+        f"{_bullets(list(removed), most)}\nPut each of these checks back, or quote in a"
+        " comment in the script the sentence of the brief that makes it wrong.")
+  if scan:
+    parts.append(
+        "These lines of your check script may let a failure pass:\n"
+        f"{_bullets(list(scan), most)}\nFor each one, quote in a comment beside it the"
+        " sentence of the brief that allows it. Where there is none, remove the exemption"
+        " and run the script again. A line that lets nothing pass can stay.")
+  return "\n\n".join(parts)
+
+
+def lint_findings(lines: list[str]) -> str:
+  return ("Possible defects that a simple text check found. Verify each one against the file"
+          " and its source before you change anything; some will be harmless:\n"
+          + "\n".join(f"- {x}" for x in lines)) if lines else ""
+
+
+def repair_prompt(findings: str, work: str, brief: str, script: str,
+                  minutes: int | None) -> str:
+  """Sends the agent back to a job whose own checks fail (plain3)."""
+  clock = f" You have about {minutes} minutes for this." if minutes else ""
+  return f"""\
+{findings}
+
+The task is saved in {brief}; read again the parts that concern these points.{clock}
+Then run {script} yourself on the saved files, all checks and not only the ones above. The
+harness runs it again when you stop, and puts the earlier files back if more checks fail
+than before.
+
+{PROTECT.format(work=work)}
+
+{FINAL}"""
+
+
+NO_FINDINGS = "NO FINDINGS"
+
+
+def reviewer_prompt(instruction: str, deliverables: list[str], scratch: str, report: str,
+                    sources: str = "", avoid: str = "") -> str:
+  """The task for a reviewer in a new conversation, who knows nothing of the work.
+
+  Args:
+    instruction: The brief.
+    deliverables: Where the delivered files are.
+    scratch: The folder the reviewer may write in.
+    report: The file for the findings; "" when the closing message is the report.
+    sources: Where the source files are, when the brief does not say so.
+    avoid: Folders with the working notes of whoever did the job.
+  """
+  listed = "\n".join(f"- {p}" for p in deliverables)
+  where = f"\nThe source files are in {sources}.\n" if sources else ""
+  keep_out = (f" Do not open anything under {avoid}, nor scripts and notes left by whoever"
+              " did the job: their reasoning must not steer you." if avoid else "")
+  save = (f"Save the report in {report} and give the same text as your closing message."
+          if report else "Give the report as your closing message.")
+  return f"""\
+Below is a job that someone else has done. You are the independent reviewer. Do not do the
+job again and do not write to anyone: check whether the delivered files meet the brief.
+
+=== The brief, as it was given to them ===
+{instruction}
+=== End of the brief ===
+
+The delivered files:
+{listed}
+{where}
+How to work:
+- Read the brief, then the source files it makes binding, then the delivered files as they
+  are on disk. List each hard requirement: a sentence with shall, must, required or the
+  like, a format, a limit, an item that has to be covered.
+- Test each one on every item it covers, with a script wherever a script can test it. Take
+  values from the delivered files and from the sources, never from memory.
+- Change nothing: you must not edit, replace, move or delete a delivered file or a source.
+  Write only in {scratch}/.{keep_out}
+
+Report only a failure of a requirement that the brief or a binding source states, and only
+when someone else can reproduce it. Never report a saving, an optimisation, a matter of
+style or a preference, nor something you could not confirm. For each failure give:
+1. Requirement: the file, its printed clause, table or label, and the quoted wording.
+2. Affected items: every one, by name.
+3. How it was reproduced: the values found, where, and the calculation or the command.
+4. Smallest fix: the least change to the delivered files that meets the requirement.
+
+If there is no such failure, the report is the single line {NO_FINDINGS}. That is a good
+answer when the work is right. {save}"""
+
+
+def findings_prompt(report: str, path: str, brief: str) -> str:
+  """Hands a reviewer's findings to the conversation that did the work."""
+  return f"""\
+An independent reviewer, who saw the brief, the sources and the saved files but not your
+reasoning, reports the failures below (saved in {path}).
+
+{report}
+
+Reproduce each one first, on the saved files and in the source it cites; the task is in
+{brief}. Where it is right, correct the deliverable with the smallest change that meets the
+requirement on every item it covers. Where it is wrong, change nothing for it."""
 
 
 def contract_prompt(instruction: str, work: str, index: str) -> str:

@@ -27,7 +27,13 @@ turn loses or breaks is put back. `PLE_REVIEW=0` leaves the turn out.
 `PLE_FLOW=plain3` is plain2 with `stages.PLAIN3_RULES` (a record file kept on disk), tool
 results that say what was cut, a list of unread source files (sources.py) and a check
 against the record in the review, and a turn that has the agent reread the record after
-the engine compacted the conversation.
+the engine compacted the conversation. The agent also writes one script that tests every
+hard requirement on the saved files (checks.py). The harness runs it after every turn that
+changed something, sends the agent back while it fails (`PLE_MAX_REPAIRS`), and undoes a
+turn after which more checks fail. The first prompt lists the installed tools and what the
+task's apps hold (apps.py); the review gets the findings of lint.py.
+`PLE_REVIEW2=1` adds a second review when checks still fail after the first.
+`PLE_REVIEWER=1` adds a reviewer in a new conversation, whose findings go to the agent.
 
 Everything here is general: no task is named, and no grader or reference
 answer is ever read.
@@ -50,7 +56,11 @@ import shlex
 import tarfile
 from typing import Any, Awaitable, Callable
 
+import apps
+import checks
 import clauses
+import installed
+import lint
 import sources
 import stages
 
@@ -266,6 +276,19 @@ MIN_REVIEW_SEC = 2 * MIN_TURN_SEC
 # follow a compaction, each with this share of the time left.
 RECORD_FILE, BRIEF_FILE = WORK_DIR + "/record.csv", WORK_DIR + "/brief.md"
 MAX_COMPACT_TURNS, COMPACT_SHARE = 2, 0.5
+# plain3: the check script, the previous version of it, what it printed, and how
+# often the agent is sent back when it fails.
+CHECK_FILE = WORK_DIR + "/checks.py"
+OLD_CHECK_FILE, CHECK_OUT = WORK_DIR + "/checks_previous.py", WORK_DIR + "/checks.out"
+MAX_REPAIRS = 3
+# plain3 with PLE_REVIEWER=1: where the reviewer may write, its report as sent to the
+# agent, and where the agent's working files are while the reviewer reads.
+REVIEWER_DIR, FINDINGS_FILE = "/tmp/ple-review", WORK_DIR + "/findings.md"
+ASIDE_DIR = "/tmp/.ple-aside"
+MAX_REPORT = 20_000
+# The agent's own scripts, read by the text checks.
+MAX_SCRIPTS, MAX_SCRIPT_BYTES = 30, 200_000
+TEMP_ROOTS = ("/tmp", "/var/tmp", "/dev/shm")
 # Searching for a file given by name only: the likely folders, then the disk.
 FIND_LIKELY_SEC, FIND_DISK_SEC = 40, 60
 LIKELY_ROOTS = ("/app", "/workspace", "/output", "/outputs", "/filesystem", "/data",
@@ -286,15 +309,35 @@ def flow_mode() -> str:
   return mode
 
 
-def draft_prompt(instruction: str) -> str:
-  """The task with the general rules, for a conversation that starts (over)."""
+def limit(name: str, default: int) -> int:
+  """A maximum number of turns, from the environment (plain3)."""
+  raw = (os.environ.get(name) or "").strip()
+  if raw and not raw.isdigit():
+    raise ValueError(f"{name} must be a whole number, not {raw!r}")
+  return int(raw) if raw else default
+
+
+def contract(workdir: str = "") -> str:
+  """What the check script must do, for the prompts."""
+  return checks.CONTRACT.format(script=CHECK_FILE, home=workdir or "the task's folder")
+
+
+def draft_prompt(instruction: str, workdir: str = "", found: str = "") -> str:
+  """The task with the general rules, for a conversation that starts (over).
+
+  Args:
+    instruction: The task's text.
+    workdir: The folder the check script runs in (plain3).
+    found: What the harness found before the work: tools and apps (plain3).
+  """
   rules = stages.COMMON
   mode = flow_mode()
-  if mode in ("plain2", "plain3"):
+  if mode == "plain2":
     rules += "\n" + stages.PLAIN2_RULES
   if mode == "plain3":
-    rules += "\n" + stages.PLAIN3_RULES.format(record=RECORD_FILE, brief=BRIEF_FILE)
-  return f"{instruction}\n\n---\nThroughout:\n{rules}"
+    rules += "\n" + stages.PLAIN3_BASE + "\n" + stages.PLAIN3_RULES.format(
+        record=RECORD_FILE, brief=BRIEF_FILE, contract=contract(workdir))
+  return f"{instruction}\n\n---\nThroughout:\n{rules}" + (f"\n\n{found}" if found else "")
 
 
 def files_prompt(problems: list[str]) -> str:
@@ -322,6 +365,8 @@ class Flow:
       exhausted: Callable[[], str] = lambda: "",
       reads: Any = None,
       compactions: Callable[[], int] = lambda: 0,
+      office: Any = None,
+      read_only: Callable[[bool], None] = lambda on: None,
   ):
     self.session, self.gate, self.turn = session, gate, turn
     self.tokens = tokens
@@ -337,6 +382,20 @@ class Flow:
     self.reads = (reads or sources.Reads(session, gate, WORK_DIR)) if self.recorded else None
     self.compactions = compactions
     self.compactions_met = self.compact_turns = 0
+    self.max_returns, self.max_compact = MAX_FILE_RETURNS, MAX_COMPACT_TURNS
+    if self.recorded:
+      self.max_repairs = limit("PLE_MAX_REPAIRS", MAX_REPAIRS)
+      self.max_returns = limit("PLE_MAX_FILE_RETURNS", MAX_FILE_RETURNS)
+      self.max_compact = limit("PLE_MAX_COMPACT_TURNS", MAX_COMPACT_TURNS)
+      self.office = office or apps.Apps(session)
+      # Has the relay refuse writes by the reviewer's tools.
+      self.read_only = read_only
+      self.checked = checks.Run(why="it was never run")  # on the files as they are now
+      self.repairs = 0
+      self.scan_told: set[str] = set()
+      self.scan_turn = self.script_turn = False
+      self.gone: list[str] = []  # checks that a new version of the script dropped
+      self.undone = ""  # what was put back after the last turn, for the next prompt
     self.deliverables = deliverable_paths(
         session.instruction, session.workdir or ""
     )
@@ -372,18 +431,30 @@ class Flow:
     if self.load_dir:
       await self.load_draft()
     elif self.plain:
+      found = ""
       if self.recorded:
         await self.guarded("sources", self.prepare())
-      await self.turn(draft_prompt(session.instruction),
+        found = await self.look_around()
+      await self.turn(draft_prompt(session.instruction, session.workdir or "", found),
                       budget_sec=self.share(PLAIN2_SHARE if self.reviewed else PLAIN_SHARE))
       if self.recorded:
         await self.guarded("record", self.record("after the work"))
+        await self.guarded("checks", self.first_check())
         # with little time left the review, which checks the record too, goes first
         need = 2 * MIN_REVIEW_SEC if self.reviewed else MIN_REVIEW_SEC
-        await self.guarded("compaction", self.after_compaction(need, guard=True))
+        await self.guarded("compaction", self.after_compaction(need))
       if self.reviewed:
         await self.guarded("review", self.review())
+        if self.recorded and os.environ.get("PLE_REVIEW2") == "1" and self.checked.failed:
+          await self.guarded("review", self.review())
+      if self.recorded:
+        await self.guarded("checks", self.repair_rounds())
       await self.work_rounds()
+      if self.recorded:
+        await self.guarded("checks", self.repair_rounds())
+        if os.environ.get("PLE_REVIEWER") == "1":
+          await self.guarded("reviewer", self.fresh_review())
+        await self.log_checks("at the end")
       await self.save_draft()
     else:
       await self.guarded("read", self.read_inputs())
@@ -537,13 +608,13 @@ class Flow:
   async def work_rounds(self) -> None:
     told: set[str] = set()
     last: list[str] = []
-    for n in range(MAX_FILE_RETURNS + 1):
+    for n in range(self.max_returns + 1):
       problems, notices = await self.work_problems()
       notices = [x for x in notices if x not in told]
       told.update(notices)
       for p in problems + notices:
         await self.session.log(f"work check {n + 1}: {p}"[:300])
-      if not problems and not notices or n == MAX_FILE_RETURNS:
+      if not problems and not notices or n == self.max_returns:
         return
       if n and problems == last and not notices and not self.unopened:
         await self.session.log("work: the same findings again, not sent back twice")
@@ -553,18 +624,24 @@ class Flow:
       if why:
         await self.session.log(f"work: not sent back, {why}")
         return
-      await self.turn(
+      step = self.turn(
           files_prompt(problems[:20]) if self.plain else
           stages.return_prompt(problems, notices) if problems else
           stages.return_prompt(["no failure, but see below"], notices),
           budget_sec=self.share(CLOSE_SHARE))
-      await self.guarded("compaction", self.after_compaction(guard=True))
+      if self.recorded:
+        await self.revise("files", step)
+      else:
+        await step
+      await self.guarded("compaction", self.after_compaction())
 
   # The record, the unread sources and compactions (plain3).
 
   async def prepare(self) -> None:
     """Saves the task's text and notes which source files there are."""
     await self.session.write_file(BRIEF_FILE, self.session.instruction.encode())
+    # a script from an earlier attempt says nothing about this one
+    await self.quiet(f"rm -f {CHECK_FILE} {OLD_CHECK_FILE} {CHECK_OUT} {FINDINGS_FILE}")
     await self.reads.start([*self.deliverables, *([self.folder] if self.folder else [])])
 
   async def record(self, when: str) -> bool:
@@ -574,8 +651,23 @@ class Flow:
     await self.session.log(f"record: {when}, {RECORD_FILE} {state}")
     return thin
 
-  async def after_compaction(self, need: float = MIN_REVIEW_SEC,
-                             guard: bool = False) -> None:
+  async def look_around(self) -> str:
+    """What the first prompt says about the container's tools and the task's apps."""
+    parts = [await self.guarded("installed", installed.describe(self.session, cad=False))]
+    if self.session.mcp_servers:
+      held = await self.guarded("apps", self.office.survey())
+      if held:
+        path = f"{WORK_DIR}/apps.txt"
+        await self.guarded("apps", self.session.write_file(
+            path, self.office.text(room=None).encode()))
+        parts.append(
+            "What the task's apps hold, as the harness listed it at the start (the full list"
+            f" is in {path}). A comment, attachment or later revision can change what a"
+            " record says: open every one on the records you use. The list may lack records"
+            f" that need a search.\n{held}")
+    return "\n\n".join(p for p in parts if p)
+
+  async def after_compaction(self, need: float = MIN_REVIEW_SEC) -> None:
     """Has the agent reread its record when the last turn was compacted.
 
     The engine reads one prompt per run, so nothing can be said to it while it
@@ -583,13 +675,11 @@ class Flow:
 
     Args:
       need: Seconds that must be left for a turn to start.
-      guard: Puts back a file that this turn loses or breaks. The review has its
-        own guard around both turns.
     """
     log = self.session.log
     while self.recorded and self.compactions() > self.compactions_met:
-      if self.compact_turns >= MAX_COMPACT_TURNS:
-        why = f"{MAX_COMPACT_TURNS} such turns were already sent"
+      if self.compact_turns >= self.max_compact:
+        why = f"{self.max_compact} such turns were already sent"
       else:
         why = "the quota is used up" if self.exhausted() else self.may_start(need)
       new, self.compactions_met = (
@@ -600,15 +690,11 @@ class Flow:
       self.compact_turns += 1
       thin = await self.record("after a compaction")
       await log(f"compaction: {new} in the last turn, sending reread turn"
-                f" {self.compact_turns} of at most {MAX_COMPACT_TURNS}")
+                f" {self.compact_turns} of at most {self.max_compact}")
       budget = self.share(COMPACT_SHARE)
-      step = self.turn(stages.compacted_prompt(
+      await self.revise("compaction", self.turn(stages.compacted_prompt(
           self.session.instruction, WORK_DIR, RECORD_FILE, thin,
-          budget and int(budget // 60)), budget_sec=budget)
-      if guard:
-        await self.guarded_files("compaction", step)
-      else:
-        await step
+          budget and int(budget // 60)), budget_sec=budget))
 
   async def review_parts(self) -> dict[str, str]:
     """The steps that plain3 adds to the review prompt."""
@@ -630,22 +716,293 @@ class Flow:
         await self.session.log(f"sources: {path}: {what}"[:300])
     thin = await self.record("before the review")
     return {"sources": stages.sources_step(WORK_DIR, unread, sources.MAX_LISTED),
-            "record": stages.record_step(RECORD_FILE, thin), "brief": BRIEF_FILE}
+            "record": stages.record_step(RECORD_FILE, thin), "brief": BRIEF_FILE,
+            "findings": await self.review_findings()}
 
-  async def guarded_files(self, name: str, step: Awaitable[Any]) -> None:
-    """Runs a turn on finished files and puts back any that it loses or breaks."""
+  async def review_findings(self) -> str:
+    """What the check script and the text checks found, for the review prompt."""
+    self.script_turn = self.script_turn or not self.checked.usable
+    found = await self.guarded("lint", self.lint()) or []
+    return "".join(f"\n\n{x}" for x in (self.check_findings(), stages.lint_findings(found)) if x)
+
+  async def lint(self) -> list[str]:
+    """Text checks on the saved deliverables."""
+    files = await self.saved_files()
+    home = posixpath.normpath(self.session.workdir or "/app")
+    roots = " ".join(shlex.quote(r) for r in dict.fromkeys(
+        (WORK_DIR, *([home] if home != "/" else []))))
+    done = await self.quiet(
+        f"timeout 20 find {roots} -xdev -type f -name '*.py' -newer {MARKER}"
+        f" -size -{MAX_SCRIPT_BYTES // 1024}k -print 2>/dev/null | head -n {MAX_SCRIPTS}")
+    scripts = []
+    for path in str(done.get("output") or "").splitlines():
+      if path.startswith("/") and path not in (CHECK_FILE, OLD_CHECK_FILE):
+        data, _ = await self.gate.fetch(path)
+        scripts.append((data or b"").decode("utf-8", "replace"))
+    found = await asyncio.wait_for(asyncio.to_thread(
+        lint.lint, files, scripts, list(self.reads.sources or [])), 120)
+    await self.session.log(f"lint: {len(files)} file(s), {len(scripts)} script(s),"
+                           f" {len(found)} possible defect(s)")
+    for line in found:
+      await self.session.log(f"lint: {line}"[:300])
+    return found
+
+  # The check script (plain3).
+
+  async def log_checks(self, when: str, more: str = "") -> None:
+    await self.session.log(f"checks: {when}, {self.checked.text()}{more}"[:500])
+
+  async def run_checks(self, script: bytes | None = None) -> checks.Run:
+    """Runs the check script on the files as they are, or another version of it."""
+    path = CHECK_FILE
+    if script is None:
+      data, reason = await self.gate.fetch(CHECK_FILE)
+      if not data:
+        return checks.Run(why=f"{CHECK_FILE} " + (
+            f"could not be read ({reason})"[:300] if reason else "is missing or empty"))
+      script = data
+    else:
+      path = OLD_CHECK_FILE
+      await self.session.write_file(path, script)
+    left = self.session.time_left()
+    seconds = checks.RUN_SEC if left is None else int(min(checks.RUN_SEC, left / 4))
+    if seconds < checks.MIN_RUN_SEC:
+      return checks.Run(script, "there was no time left to run it")
+    try:
+      return await checks.run(self.session, self.gate, script, path, CHECK_OUT, seconds)
+    finally:
+      if path != CHECK_FILE:
+        await self.quiet(f"rm -f {path}")
+
+  async def first_check(self) -> None:
+    self.checked = await self.run_checks()
+    await self.log_checks("after the work")
+    for line in self.checked.lines[:5]:
+      await self.session.log(f"checks: {line}")
+
+  def new_scan(self) -> list[str]:
+    """Lines of the script that may be exemptions and were not quoted back yet."""
+    if not self.checked.usable:
+      return []
+    text = lambda x: x.partition("): ")[2]
+    return [x for x in checks.scan(self.checked.script) if text(x) not in self.scan_told
+            ][: checks.MAX_SCAN]
+
+  def check_findings(self) -> str:
+    """What the next prompt says about the check script; counts it as said."""
+    scan, run = self.new_scan(), self.checked
+    self.scan_told.update(x.partition("): ")[2] for x in scan)
+    text = stages.check_findings(
+        contract(self.session.workdir or ""), CHECK_FILE, why=run.why, total=run.total,
+        failed=run.failed, lines=run.lines, removed=self.gone, scan=scan,
+        undone=self.undone, most=checks.MAX_LINES)
+    self.gone, self.undone = [], ""
+    return text
+
+  async def repair_rounds(self) -> None:
+    """Sends the agent back while its own checks fail."""
+    log = self.session.log
+    while True:
+      run = self.checked
+      ask = not run.usable and not self.script_turn
+      # exemptions alone are worth one turn, not one for each new line
+      scan = not self.scan_turn and bool(self.new_scan())
+      if not (run.failed or self.gone or ask or scan):
+        return
+      why = (f"{self.repairs} repair turn(s) were already sent"
+             if self.repairs >= self.max_repairs else
+             "the quota is used up" if self.exhausted() else self.may_start(MIN_TURN_SEC))
+      if why:
+        await self.log_checks("not sent back", f"; {why}")
+        return
+      self.repairs += 1
+      self.script_turn = self.script_turn or ask
+      self.scan_turn = self.scan_turn or scan
+      budget = self.share(CLOSE_SHARE)
+      await log(f"checks: sending repair turn {self.repairs} of at most {self.max_repairs}"
+                f" ({run.text()}, {len(self.gone)} note(s) on dropped checks)"[:400])
+      await self.revise("repair", self.turn(stages.repair_prompt(
+          self.check_findings(), WORK_DIR, BRIEF_FILE, CHECK_FILE,
+          budget and int(budget // 60)), budget_sec=budget))
+      await self.guarded("compaction", self.after_compaction())
+
+  async def judge(self, name: str, there: list[str], stamp: str, message: str,
+                  lost: bool) -> None:
+    """Keeps a revision only when no more checks fail than before it.
+
+    Args:
+      name: The snapshot from before the revision.
+      there: The files in it.
+      stamp: The fingerprint of the files then.
+      message: The final message then.
+      lost: Whether the revision lost or broke a file; the snapshot is back then.
+    """
+    old = self.checked
+    new = await self.run_checks() if await self.changed(old, stamp) else old
+    put_back = ("After your last change the harness put the earlier files back: {}."
+                " The saved files are again those from before that change.")
+    if new is old:
+      if lost:
+        self.undone = put_back.format("a file was lost or broken")
+      await self.log_checks(f"after {name}", "; restored, a file was lost or broken" if lost
+                            else ", nothing changed")
+      return
+    same = new.script == old.script
+    old_now, worse, notes = None, "", []
+    if old.usable and not same and not lost:
+      # the version the agent had before also judges the new files
+      old_now = await self.run_checks(old.script)
+    if old.usable and not same:
+      notes = checks.removed(old, new, old_now)
+    if lost:
+      worse = "a file was lost or broken"
+    elif old.usable and there:
+      judged = old_now if old_now and (old_now.usable or not new.usable) else new
+      if not judged.usable:
+        worse = f"the result of the checks is not known: {judged.why}"
+      elif judged.failed > old.failed and judged.script == old.script:
+        worse = f"{judged.failed} checks fail, {old.failed} before"
+      elif new.usable and new.failed > old.failed:
+        worse = await self.fails_less(name, there, new)
+    if worse and not lost:
+      await self.restore(name, there)
+      if message:
+        self.session.final_message = message
+    for note in notes:
+      await self.session.log(f"checks: the script changed: {note}"[:300])
+    if not new.usable and old.usable or worse and notes:
+      # an unusable or thinner script does not replace the one that worked
+      await self.session.write_file(CHECK_FILE, old.script)
+      await self.session.log("checks: the earlier version of the script was put back")
+      self.checked = old if worse else old_now or new
+    else:
+      self.checked = await self.run_checks() if worse else new
+    self.gone = notes
+    if worse:
+      self.undone = put_back.format(worse)
+    await self.log_checks(f"after {name}", f"; {'restored' if worse else 'kept'}"
+                          + (f", {worse}" if worse else ""))
+    for line in self.checked.lines[:5]:
+      await self.session.log(f"checks: {line}")
+
+  async def changed(self, old: checks.Run, stamp: str) -> bool:
+    if await self.stamp() != stamp:
+      return True
+    data, _ = await self.gate.fetch(CHECK_FILE)
+    return (data or None) != old.script
+
+  async def fails_less(self, name: str, there: list[str], new: checks.Run) -> str:
+    """Why the files in the snapshot are better by the new script, or "".
+
+    A script that tests more may fail more on the same files, which is no reason
+    to undo a revision. So the new script also judges the files from before.
+    """
+    await self.file_problems()
+    now = [p for p, s in (await self.states(self.deliverables)).items() if s != "missing"]
+    await self.keep("revised", now)
+    try:
+      await self.restore(name, there)
+      before = await self.run_checks()
+    finally:
+      await self.restore("revised", now)
+    if before.usable and before.failed < new.failed:
+      return f"{new.failed} checks of the new script fail, {before.failed} on the earlier files"
+    return ""
+
+  # The reviewer in a new conversation (plain3 with PLE_REVIEWER=1).
+
+  async def fresh_review(self) -> None:
+    """Has a reviewer who knows nothing of the work look for failures."""
+    log = self.session.log
+    why = "the quota is used up" if self.exhausted() else self.may_start(2 * MIN_REVIEW_SEC)
+    if why:
+      await log(f"reviewer: not started, {why}")
+      return
+    await self.file_problems()
+    before = await self.states(self.deliverables)
+    there = [p for p, state in before.items() if state != "missing"]
+    if not there:
+      await log("reviewer: not started, there is no deliverable")
+      return
+    await self.keep("reviewer", there)
+    stamp, own = await self.stamp(), f"{REVIEWER_DIR}/findings.md"
+    await self.quiet(f"rm -rf {REVIEWER_DIR} && mkdir -p {REVIEWER_DIR}")
+    await log(f"reviewer: started, {len(there)} file(s) kept")
+    said = None
+    try:
+      # out of the way, so that the record and the checks do not steer the reviewer
+      await self.quiet(
+          f"mkdir -p {ASIDE_DIR} && find {WORK_DIR} -mindepth 1 -maxdepth 1 ! -name kept"
+          f" ! -name .start -exec mv -f -t {ASIDE_DIR} {{}} +")
+      self.reads.paused = True
+      self.read_only(True)
+      said = await self.guarded("reviewer", self.turn(
+          stages.reviewer_prompt(self.session.instruction, there, REVIEWER_DIR, own,
+                                 avoid=WORK_DIR),
+          thread="reviewer", budget_sec=self.share(COMPACT_SHARE)))
+    finally:
+      self.read_only(False)
+      self.reads.paused = False
+      await self.quiet(f"mkdir -p {WORK_DIR} && find {ASIDE_DIR} -mindepth 1 -maxdepth 1"
+                       f" -exec mv -f -t {WORK_DIR} {{}} + ; rmdir {ASIDE_DIR}")
+      await self.file_problems()  # an answer folder may hold more files now
+      if await self.stamp() != stamp:
+        for path, state in (await self.states(self.deliverables)).items():
+          if state != "missing" and path not in there:
+            await self.quiet(f"rm -f {shlex.quote(path)}")
+        await self.restore("reviewer", there)
+        await self.file_problems()
+        await log("reviewer: it changed a deliverable; put it back")
+    data, _ = await self.gate.fetch(own)
+    report = ((data or b"").decode("utf-8", "replace").strip()
+              or str(said or "").strip())[:MAX_REPORT]
+    if not report:
+      await log("reviewer: no usable report")
+      return
+    await self.session.write_file(FINDINGS_FILE, report.encode())
+    if re.match(rf"[\s#*`]*{stages.NO_FINDINGS}\b", report):
+      await log("reviewer: no findings")
+      return
+    await log(f"reviewer: {len(report):,} characters of findings, saved in {FINDINGS_FILE}")
+    why = "the quota is used up" if self.exhausted() else self.may_start(MIN_TURN_SEC)
+    if why:
+      await log(f"reviewer: findings not passed on, {why}")
+      return
+    budget = self.share(CLOSE_SHARE)
+    await self.revise("findings", self.turn(stages.repair_prompt(
+        "\n\n".join(filter(None, (
+            stages.findings_prompt(report, FINDINGS_FILE, BRIEF_FILE), self.check_findings()))),
+        WORK_DIR, BRIEF_FILE, CHECK_FILE, budget and int(budget // 60)), budget_sec=budget))
+    await self.guarded("compaction", self.after_compaction())
+    await self.repair_rounds()
+
+  async def revise(self, name: str, step: Awaitable[Any]) -> list[str]:
+    """Runs a turn on finished files and undoes it when it makes them worse.
+
+    Returns:
+      The files that the turn lost or broke, which are put back.
+    """
     try:
       await self.file_problems()  # finds the files when only a folder or name is given
       before = await self.states(self.deliverables)
       there = [p for p, state in before.items() if state != "missing"]
       if there:
         await self.keep(name, there)
+      stamp = await self.stamp()
     except BaseException:
       step.close()  # never started
       raise
     message = self.session.final_message or ""
     await self.guarded(name, step)
-    await self.put_back(name, before, there, message)
+    back = await self.put_back(name, before, there, message)
+    if back and len(back) < len(there):
+      # one version of all files, not a mixture
+      await self.restore(name, there)
+      if message:
+        self.session.final_message = message
+    await self.file_problems()  # a turn can add files to an answer folder
+    await self.judge(name, there, stamp, message, bool(back))
+    return back
 
   # The finish review (plain2, plain3).
 
@@ -678,23 +1035,39 @@ class Flow:
       await log(f"review: not started, {why}")
       return
     problems = await self.file_problems() or []
+    if self.recorded:
+      await self.checked_review(problems)
+      return
     before = await self.states(self.deliverables)
     there = [p for p, state in before.items() if state != "missing"]
     if there:
       await self.keep("review", there)
     stamp, message = await self.stamp(), self.session.final_message or ""
     await log(f"review: started, {len(there)} file(s) kept, {len(problems)} problem(s) passed on")
-    more = await self.review_parts() if self.recorded else {}
     budget = self.share(CLOSE_SHARE)
     await self.guarded("review", self.turn(
+        stages.review_prompt(WORK_DIR, problems[:20], budget and int(budget // 60)),
+        budget_sec=budget))
+    if self.exhausted():
+      await log("review: cut short, the quota is used up")
+    back = await self.put_back("review", before, there, message)
+    changed = await self.stamp() != stamp
+    await log(f"review: done, files {'changed' if changed else 'unchanged'},"
+              f" {len(back)} put back")
+
+  async def checked_review(self, problems: list[str]) -> None:
+    """The review of plain3, undone when more checks fail after it."""
+    log, stamp = self.session.log, await self.stamp()
+    more = await self.review_parts()
+    await log(f"review: started, {len(problems)} problem(s) passed on")
+    budget = self.share(CLOSE_SHARE)
+    back = await self.revise("review", self.turn(
         stages.review_prompt(WORK_DIR, problems[:20], budget and int(budget // 60), **more),
         budget_sec=budget))
     if self.exhausted():
       await log("review: cut short, the quota is used up")
-    if self.recorded:
-      await self.guarded("compaction", self.after_compaction())
-      await self.guarded("record", self.record("after the review"))
-    back = await self.put_back("review", before, there, message)
+    await self.guarded("compaction", self.after_compaction())
+    await self.guarded("record", self.record("after the review"))
     changed = await self.stamp() != stamp
     await log(f"review: done, files {'changed' if changed else 'unchanged'},"
               f" {len(back)} put back")
@@ -890,9 +1263,12 @@ class Flow:
     `None` means that nothing was checked, which is not the same as no problem.
     """
     missing: list[str] = []
+    misplaced: list[str] = []
     self.absent = 0
     if self.folder or self.names:
       self.deliverables = await self.locate()
+      if self.recorded and self.names:
+        misplaced = self.drop_temporary()
       if self.folder and not self.deliverables:
         if self.search_cut:
           return None
@@ -900,7 +1276,7 @@ class Flow:
       seen = {posixpath.basename(p) for p in self.deliverables}
       absent = [n for n in self.names if n not in seen]
       if absent and not self.session.mcp_servers and not self.search_cut:
-        return [f"MISSING {n}: no file with this name was written" for n in absent]
+        return misplaced + [f"MISSING {n}: no file with this name was written" for n in absent]
       # It may exist only in an app's document store, or where a search that ran
       # out of time did not look, so the agent is asked, and only once.
       home = self.session.workdir or "the working folder"
@@ -926,7 +1302,51 @@ class Flow:
     else:
       self.absent = 0
       return None
-    return missing + [r.line() for r in results if r.status != "PASS"]
+    if self.recorded and not self.names and not self.folder:
+      misplaced = await self.find_misplaced(
+          [r.item.path for r in results if r.status == "MISSING"])
+    return misplaced + missing + [
+        r.line() for r in results if r.status != "PASS"
+        and not (r.status == "MISSING" and any(f" {r.item.path}:" in m for m in misplaced))]
+
+  def temporary(self, path: str) -> bool:
+    """Whether a file is in a temporary folder or among the working files."""
+    inside = lambda root: path.startswith(root.rstrip("/") + "/")
+    home = posixpath.normpath(self.session.workdir or "/app")
+    if inside(WORK_DIR):
+      return True
+    return any(inside(r) for r in TEMP_ROOTS) and (home == "/" or not inside(home))
+
+  def drop_temporary(self) -> list[str]:
+    """Problems for files, given by name only, that exist in a temporary folder alone.
+
+    A temporary copy of a file that is also elsewhere is no deliverable.
+    """
+    good = [p for p in self.deliverables if not self.temporary(p)]
+    placed = {posixpath.basename(p) for p in good}
+    alone = [p for p in self.deliverables if posixpath.basename(p) not in placed]
+    self.deliverables = good + alone
+    home = (self.session.workdir or "the working folder").rstrip("/")
+    return [f"MISSING {home}/{posixpath.basename(p)}: this file exists only in a temporary"
+            f" folder, at {p}, where nobody will find it. Save the final version at"
+            f" {home}/{posixpath.basename(p)}" for p in alone]
+
+  async def find_misplaced(self, paths: list[str]) -> list[str]:
+    """Problems for files that are in a temporary folder and not where they belong."""
+    if not paths:
+      return []
+    named = " -o ".join(f"-name {shlex.quote(posixpath.basename(p))}" for p in paths)
+    found = await self.search(
+        f"find {' '.join(TEMP_ROOTS)} {WORK_DIR} -xdev -type f \\( {named} \\)"
+        f" -newer {MARKER}", FIND_LIKELY_SEC)
+    out = []
+    for path in paths:
+      there = next((p for p in dict.fromkeys(found) if self.temporary(p)
+                    and posixpath.basename(p) == posixpath.basename(path)), "")
+      if there:
+        out.append(f"MISSING {path}: this file exists only in a temporary folder, at {there}."
+                   f" Save the final version at {path}")
+    return out
 
   @staticmethod
   def gate_item(path: str) -> Any:

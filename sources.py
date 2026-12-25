@@ -3,8 +3,9 @@
 The source files are those that exist when the run starts, so nothing the agent
 makes is one of them. The relay's tools report what they delivered, after any
 shortening: lines of a text file, characters of a page or rows of a sheet, and
-the area of a page or picture that was viewed. What the agent reads with shell
-commands is not known here and is never counted.
+the area of a page or picture that was viewed. A shell command that prints a
+source file (shellreads.py) counts too: in full after `cat`, else as a part of
+unknown extent.
 
 The record is kept in the harness and saved in the work folder, so that a
 restarted harness goes on with it.
@@ -20,6 +21,7 @@ import shlex
 import time
 from typing import Any
 
+import shellreads
 import taskbridge
 
 MAX_FILES = 3000
@@ -36,6 +38,12 @@ UNREADABLE = frozenset(
     ".zip .tar .gz .tgz .bz2 .xz .7z .rar .exe .dll .so .o .a .pyc .whl .jar .dwg .rvt .rfa"
     " .nwd .nwc .skp .bin .db .sqlite .sqlite3 .pkl .npy .npz .parquet .h5 .mat .mp3 .mp4"
     " .wav .avi .mov .doc .ppt .msg .mdb .accdb .ttf .otf .woff .woff2".split())
+# Words in a path that suggest that the document governs the work.
+_GOVERNS = re.compile(
+    r"(?<![a-z])(?:basis[ _.\-]*of[ _.\-]*design|bod|specs?|specifications?|codes?"
+    r"|standards?|criteria|criterion|requirements?|procedures?|addend(?:um|a)"
+    r"|amend(?:ment|ed)s?|rfis?|rev(?:ision|ised)?s?[ _.\-]?[a-z\d]?|supersed\w*"
+    r"|errata|bulletins?)(?![a-z])", re.I)
 _NAMED = re.compile(r"(?<![\w/.:~\-])/[\w.\-]+(?:/[\w.\-]+)*/?")
 _SHOWN = re.compile(r"(?:page|\d+ x \d+ px, frame) (\d+) of (\d+)")
 _BOX = re.compile(r"\(x (\d+)%-(\d+)%, y (\d+)%-(\d+)% of the page\)")
@@ -93,6 +101,8 @@ class Reads:
     self.cut = False
     self.files: dict[str, dict[str, Any]] = {}
     self.saved_at, self.dirty = 0.0, False
+    self.paused = False  # another conversation is reading
+    self.tops: dict[str, str] = {}  # top folder: what it is a link to
 
   # What was delivered.
 
@@ -137,6 +147,32 @@ class Reads:
             if box else [0, 0, 1, 1])
     self._units(path, unit, count)["boxes"].setdefault(str(n), []).append(area)
 
+  async def shell(self, command: str, cut: bool) -> None:
+    """Notes the source files that a shell command printed.
+
+    Args:
+      command: The command as the agent wrote it.
+      cut: Whether the agent saw only the start of the output.
+    """
+    if not self.sources:
+      return
+    home = posixpath.normpath(self.session.workdir or "/")
+    top = lambda p: "/" + p.split("/")[1]
+    new = {top(p) for p in (home, *self.sources, *_NAMED.findall(command))} - {
+        "/", *self.tops}
+    if new:
+      self.tops.update(await self.gate.canonical(sorted(new)))
+    real = lambda p: self.tops.get(top(p), top(p)) + p[len(top(p)):]
+    names = {real(p): p for p in self.sources}
+    for link, target in self.tops.items():
+      if link != target:
+        command = re.sub(rf"(?<![\w/.\-]){re.escape(link)}(?![\w.\-])",
+                         lambda _, t=target: t, command)
+    for path, extent in shellreads.parse(command, real(home), names).items():
+      entry = self._file(names[path])
+      if entry.get("shell") != shellreads.FULL:
+        entry["shell"] = shellreads.PART if cut else extent
+
   def unreadable(self, path: str, why: str) -> None:
     self._file(path)["unreadable"] = why[:200]
 
@@ -145,7 +181,11 @@ class Reads:
 
     async def seen(fields: dict[str, Any]) -> dict[str, Any]:
       path = str(fields.get("path") or "")
-      if fields.get("image"):
+      if self.paused:
+        return {"ok": True}
+      if fields.get("shell"):
+        await self.shell(str(fields["shell"]), bool(fields.get("cut")))
+      elif fields.get("image"):
         self.view(path, "")
       elif fields.get("unreadable"):
         self.unreadable(path, str(fields["unreadable"]))
@@ -224,6 +264,9 @@ class Reads:
 
   def left(self, entry: dict[str, Any]) -> tuple[float, str]:
     """The share of a file that was never shown, and which part that is."""
+    shell = entry.get("shell")
+    if shell == shellreads.FULL:
+      return 0.0, ""
     out = []
     lines = entry.get("lines")
     if lines:
@@ -259,10 +302,28 @@ class Reads:
         text.append(f"and parts of {len(some) - MAX_RANGES} more")
       out.append((share / max(1, units["count"]), "; ".join(text)))
     # a text file may have been read by line and by part: the fuller one counts
+    if shell:
+      # how much a grep or a script printed is not known: count it as half
+      share, what = min(out) if out else (1.0, "")
+      note = "read in part with shell commands"
+      return share / 2, f"{what}; {note}" if what else f"{note} only"
     return min(out) if out else (1.0, "never opened")
 
+  def rank(self, path: str) -> int:
+    """0 for a file the task names, 1 for one that looks like it governs, else 2."""
+    name, text = posixpath.basename(path).lower(), self.session.instruction.lower()
+    stem = posixpath.splitext(name)[0]
+    if name in text or len(stem) > 5 and re.search(
+        rf"(?<![\w\-]){re.escape(stem)}(?![\w\-])", text):
+      return 0
+    home = posixpath.normpath(self.session.workdir or "/").rstrip("/") + "/"
+    return 1 if _GOVERNS.search(path.removeprefix(home).replace("_", " ")) else 2
+
   async def unread(self) -> dict[str, Any] | None:
-    """The gaps, largest first: `gaps`, `unreadable`, `tracked`, `cut`; None if unknown."""
+    """What was not shown: `gaps`, `unreadable`, `tracked`, `cut`; None if unknown.
+
+    Gaps are in the order of `rank`, the largest first within each rank.
+    """
     if self.sources is None:
       return None
     names = list(dict.fromkeys([*self.sources, *self.files]))
@@ -279,7 +340,7 @@ class Reads:
         continue
       done.add(real[path])
       entry = known.get(path) or known.get(real[path]) or {}
-      opened = entry.get("lines") or entry.get("units")
+      opened = entry.get("lines") or entry.get("units") or entry.get("shell")
       if not opened and (entry.get("unreadable")
                          or posixpath.splitext(path.lower())[1] in UNREADABLE):
         unreadable.append(path)
@@ -287,6 +348,6 @@ class Reads:
       share, what = self.left(entry)
       if share > 0:
         rows.append((share * size, path, what))
-    rows.sort(key=lambda r: (-r[0], r[1]))
+    rows.sort(key=lambda r: (self.rank(r[1]), -r[0], r[1]))
     return {"gaps": [(p, w) for _, p, w in rows], "unreadable": unreadable,
             "tracked": len(done), "cut": self.cut}
