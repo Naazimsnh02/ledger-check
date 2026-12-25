@@ -296,6 +296,37 @@ COMMON = """\
 - Write Python to script files and run those, on Python 3.
 - When you finish, reopen the saved files as the reader will get them."""
 
+# Added to COMMON in the plain2 flow.
+PLAIN2_RULES = """\
+- Keep a list of every doubt, assumption and risk you write down. Settle each before you
+  finish: read the source, compute it, or change the deliverable so that it holds either
+  way. State one that stays open in the deliverable, not only in your final message.
+- When you find that an input, a document or an assumption does not apply, list everything
+  that depends on it. Recompute each from the right value or mark it undetermined; never
+  carry it on as provisional.
+- Apply each rule to every item it covers, not only where you first noticed it. Take a
+  required list of checks or items from the document that governs it, and give every one a
+  result: pass, fail or inconclusive, with the basis.
+- Where requirements are to be listed, write one row for each requirement used, with its
+  clause, table or label as printed in the source. Nothing you used may be missing.
+- A self-check tests the brief's sentence exactly as it is worded. Add no exemption,
+  tolerance or skip that the brief does not state. Test every hard limit on the saved files,
+  not on your working data. If a check fails, change the deliverable, not the check.
+- Give an approval, release or other go-ahead only when the records show that each stated
+  condition is met. Otherwise withhold it and say what is missing. This is about go-aheads
+  only: always complete the designs and calculations you were asked for.
+- Report every conflict between records and every permission the work needs that no record
+  gives, even when it does not change the result, and say what a reported figure leaves
+  out. Put this in the deliverable where its format has room for text, never by adding
+  fields to a fixed format.
+- When the least-cost or best design is asked for, search every variable you are free to
+  choose until a finer step gains nothing. Add no margin the brief does not ask for.
+- In headline numbers make only the changes the brief calls for. Give refinements of your
+  own separately, with their effect.
+- When you start from a template or an earlier document, decide on every paragraph: keep it
+  because it applies, replace it, or delete it. Leave no placeholder or guidance text.
+- Answer each thing asked with a specific value, name or verdict, not with a summary."""
+
 CALCULATION = """\
 Work in this order and keep the record files in {work}/ as you go.
 
@@ -382,6 +413,41 @@ Copy names exactly as printed. In decisions list every field whose value is your
 settings and set points included. {index}
 
 Stop when the file is saved."""
+
+
+def review_prompt(work: str, problems: list[str], minutes: int | None) -> str:
+  """The finish review of the plain2 flow, sent to the conversation that did the work."""
+  found = ("\n\nThe harness opened the output files and found these problems; fix them as"
+           " well:\n" + "\n".join(f"- {p}" for p in problems)) if problems else ""
+  clock = f" You have about {minutes} minutes for this." if minutes else ""
+  return f"""\
+Before this job is closed, review it once against the brief as a strict checker would.{clock}
+Read the task again from the start of this conversation, then do these steps in order.
+
+1. Open points. Go through your notes, your scripts' output, the saved files and your last
+   message, and list every doubt, assumption, risk, caveat, provisional value and "if" you
+   wrote in any of them. For each one do the first of these that is possible:
+   a. settle it: read the governing source or compute it, and correct whatever depends on it;
+   b. change the deliverable so that it holds under both readings;
+   c. state it plainly in the deliverable, with what is missing and what it affects.
+   Work each point out again from the evidence. Do not reverse a sound result merely because
+   it was doubted, and do not add caveats to a point that is settled.
+2. Requirements. From the brief, and from the documents it makes binding, take every sentence
+   with shall, must, required or the like, and every item, case, file or stage it applies to.
+   Save the table as {work}/review.csv with the columns requirement, source, item, result, basis:
+   one row for each requirement and item, no blank results. Take each result from the saved
+   files, reopened, with a script wherever a script can test it. Test the exact wording of the
+   brief, with no exemption, tolerance or skip that it does not state.
+3. Fixes. Correct every failure in the deliverable itself, then test the affected rows again.
+   If you cannot tell whether a row passes, settle it as in step 1.
+
+Protect what is already saved. Never replace a complete, valid file with an incomplete one:
+write the new version beside it under {work}/, open and check it, then move it into place. Do not
+delete or rename an output file. If nothing needs changing, leave the files as they are.
+The review table is your working record and not a deliverable.{found}
+
+End with the complete final answer to the task, in the form the task asks for, as if the
+earlier one had not been sent. Do not describe this review in it."""
 
 
 def contract_prompt(instruction: str, work: str, index: str) -> str:

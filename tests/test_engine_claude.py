@@ -292,6 +292,28 @@ class SolveTest(unittest.TestCase):
       self.assertIn("complete, valid first version of every required deliverable", said_to)
       self.assertIn("time limit of a few minutes", said_to)
 
+  def test_plain2_on_both_engines(self):
+    """The rules reach the first prompt; the review resumes the conversation."""
+    start = {"event": "init", "conversation_id": "c1"}
+    done = {"event": "result", "result": {"status": "SUCCESS", "response": "Done."}}
+    rules = serve.flow.stages.PLAIN2_RULES
+    _, agy, _ = self.solve([([start, done], 0)] * 2, engine="agy", PLE_FLOW="plain2")
+    self.assertIn(rules, agy[0].argv[2])
+    self.assertIn("Before this job is closed", agy[1].argv[2])
+    self.assertEqual(agy[1].argv[-2:], ["--conversation", "c1"])
+    answer, claude, _ = self.solve(
+        [([init(), result("First.")], 0), ([init(), result("Reviewed.")], 0)], PLE_FLOW="plain2")
+    self.assertIn(rules, claude[0].stdin.decode())
+    self.assertIn("Before this job is closed", claude[1].stdin.decode())
+    self.assertEqual(claude[1].argv[-2:], ["--resume", SID])
+    self.assertEqual(answer, "Reviewed.")
+
+  def test_no_review_after_a_quota_stop(self):
+    limited = [init(), said("m1", text("Half done.")), *LIMITED[1:]]
+    answer, calls, session = self.solve([(limited, 1)], PLE_FLOW="plain2")
+    self.assertEqual((answer, len(calls)), ("Half done.", 1))
+    self.assertIn("review: not started, the quota is used up", session.logs)
+
   def test_unknown_engine_is_refused(self):
     with mock.patch.dict(os.environ, {"PLE_ENGINE": "other"}):
       self.assertRaises(ValueError, serve.engine)

@@ -20,6 +20,10 @@ conversation.
 
 `PLE_FLOW=plain` runs one work turn and the check that the files asked for are
 there and open (at most two returns), without contract, record and challenge.
+`PLE_FLOW=plain2` adds the working rules `stages.PLAIN2_RULES` to that turn and, before
+the file check, one turn in the same conversation in which the agent settles its
+own open points and checks the saved files against the brief. A file that this
+turn loses or breaks is put back. `PLE_REVIEW=0` leaves the turn out.
 
 Everything here is general: no task is named, and no grader or reference
 answer is ever read.
@@ -249,6 +253,16 @@ MIN_CHALLENGE_SEC = 1500
 WORK_SHARE, CHALLENGE_SHARE, CLOSE_SHARE = 0.6, 0.5, 0.6
 # In the plain flow only the file check follows the work.
 PLAIN_SHARE = 0.9
+# In plain2 the review follows the work as well.
+PLAIN2_SHARE = 0.8
+# A review needs one turn's time and must leave another for a file return.
+MIN_REVIEW_SEC = 2 * MIN_TURN_SEC
+# Searching for a file given by name only: the likely folders, then the disk.
+FIND_LIKELY_SEC, FIND_DISK_SEC = 40, 60
+LIKELY_ROOTS = ("/app", "/workspace", "/output", "/outputs", "/filesystem", "/data",
+                "/mnt", "/home", "/root", "/tmp")
+SKIP_ROOTS = ("/proc", "/sys", "/dev", "/run", "/usr", "/opt", "/lib", "/lib64",
+              "/bin", "/sbin", "/boot", "/etc")
 # Input files read for the clause index.
 MAX_INPUTS, MAX_INPUT_BYTES, MAX_ALL_BYTES = 400, 80 << 20, 300 << 20
 INDEX_SEC = 420
@@ -256,9 +270,19 @@ SKIP_INPUT = ("*/tools/*", "*/node_modules/*", "*/.*", "*/__pycache__/*", "*/out
 RECORD = ("checks.csv", "search.csv", "decisions.csv", "compare.csv")
 
 
+def flow_mode() -> str:
+  mode = os.environ.get("PLE_FLOW") or "v2"
+  if mode not in ("v2", "plain", "plain2"):
+    raise ValueError(f"PLE_FLOW must be v2, plain or plain2, not {mode!r}")
+  return mode
+
+
 def draft_prompt(instruction: str) -> str:
-  """The task with the general rules, for a conversation that must start over."""
-  return f"{instruction}\n\n---\nThroughout:\n{stages.COMMON}"
+  """The task with the general rules, for a conversation that starts (over)."""
+  rules = stages.COMMON
+  if flow_mode() == "plain2":
+    rules += "\n" + stages.PLAIN2_RULES
+  return f"{instruction}\n\n---\nThroughout:\n{rules}"
 
 
 def files_prompt(problems: list[str]) -> str:
@@ -283,13 +307,15 @@ class Flow:
       gate: Any,
       turn: Callable[..., Awaitable[None]],
       tokens: Callable[[], int] = lambda: 0,
+      exhausted: Callable[[], str] = lambda: "",
   ):
     self.session, self.gate, self.turn = session, gate, turn
     self.tokens = tokens
-    mode = os.environ.get("PLE_FLOW") or "v2"
-    if mode not in ("v2", "plain"):
-      raise ValueError(f"PLE_FLOW must be v2 or plain, not {mode!r}")
-    self.plain = mode == "plain"
+    # Why no turn can start any more (the account's quota is used up), or "".
+    self.exhausted = exhausted
+    mode = flow_mode()
+    self.plain = mode != "v2"
+    self.reviewed = mode == "plain2" and os.environ.get("PLE_REVIEW") != "0"
     self.deliverables = deliverable_paths(
         session.instruction, session.workdir or ""
     )
@@ -309,6 +335,8 @@ class Flow:
     self.contract_asked = False
     self.route = "calculation"
     self.unopened = False
+    self.absent = 0  # named files not found that may be elsewhere
+    self.search_cut = False
     self.best: dict[str, Any] | None = None
     self.best_stamp = self.best_message = ""
 
@@ -324,7 +352,9 @@ class Flow:
       await self.load_draft()
     elif self.plain:
       await self.turn(draft_prompt(session.instruction),
-                      budget_sec=self.share(PLAIN_SHARE))
+                      budget_sec=self.share(PLAIN2_SHARE if self.reviewed else PLAIN_SHARE))
+      if self.reviewed:
+        await self.guarded("review", self.review())
       await self.work_rounds()
       await self.save_draft()
     else:
@@ -456,13 +486,14 @@ class Flow:
   async def work_problems(self) -> tuple[list[str], list[str]]:
     """What code finds in the files and in the record: (problems, notices)."""
     opened = await self.file_problems()
-    self.unopened = bool(opened)
+    # A named file that may be in an app only is asked for once, not twice.
+    self.unopened = len(opened or []) > self.absent
     if opened is None:
       await self.session.log("files: NOT CHECKED")
     else:
+      total = len(self.deliverables) + self.absent
       await self.session.log(
-          f"files: {max(0, len(self.deliverables) - len(opened))} of"
-          f" {len(self.deliverables)} open")
+          f"files: {max(0, total - len(opened))} of {total} open")
     problems, notices = list(opened or []), []
     if self.contract.get("files") and self.deliverables:
       found, notices = await asyncio.to_thread(
@@ -500,6 +531,64 @@ class Flow:
           stages.return_prompt(["no failure, but see below"], notices),
           budget_sec=self.share(CLOSE_SHARE))
 
+  # The finish review (plain2).
+
+  async def states(self, paths: list[str]) -> dict[str, str]:
+    """Each file's state: open, missing, unknown (not checked), or why it fails."""
+    out = {}
+    for path in paths:
+      try:
+        done = await self.gate.check_one(self.gate_item(path))
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        if type(exc).__name__ == "Cancelled":
+          raise
+        out[path] = "unknown"
+        continue
+      if done.status == "PASS":
+        out[path] = "open"
+      elif done.status == "MISSING":
+        out[path] = "missing"
+      else:
+        reason = "; ".join(done.problems)
+        # a failed request says nothing about the file
+        out[path] = "unknown" if reason.startswith("the harness could not") else reason
+    return out
+
+  async def review(self) -> None:
+    """One turn in which the agent settles its open points; loses no file."""
+    log = self.session.log
+    why = ("the quota is used up" if self.exhausted() else self.may_start(MIN_REVIEW_SEC))
+    if why:
+      await log(f"review: not started, {why}")
+      return
+    problems = await self.file_problems() or []
+    before = await self.states(self.deliverables)
+    there = [p for p, state in before.items() if state != "missing"]
+    if there:
+      await self.keep("review", there)
+    stamp, message = await self.stamp(), self.session.final_message or ""
+    await log(f"review: started, {len(there)} file(s) kept, {len(problems)} problem(s) passed on")
+    budget = self.share(CLOSE_SHARE)
+    await self.guarded("review", self.turn(
+        stages.review_prompt(WORK_DIR, problems[:20], budget and int(budget // 60)),
+        budget_sec=budget))
+    if self.exhausted():
+      await log("review: cut short, the quota is used up")
+    after, back = await self.states(there), []
+    for path, state in after.items():
+      if state == "unknown":
+        await log(f"review: {path} could not be checked, left as it is"[:300])
+      elif state == "missing" or state != "open" and before[path] == "open":
+        await log(f"review: {path} was lost or broken ({state}); putting it back"[:300])
+        back.append(path)
+    if back:
+      await self.restore("review", back)
+      if len(back) == len(there) and message:
+        self.session.final_message = message  # it describes these files
+    changed = await self.stamp() != stamp
+    await log(f"review: done, files {'changed' if changed else 'unchanged'},"
+              f" {len(back)} put back")
+
   # 4-6. Challenge, close and accept.
 
   async def stamp(self) -> str:
@@ -509,17 +598,18 @@ class Flow:
         k.encode() + hashlib.sha256(v).digest() for k, v in sorted(files.items())
     )).hexdigest() if files else ""
 
-  async def keep(self, name: str) -> None:
-    paths = " ".join(shlex.quote(p) for p in self.deliverables)
+  async def keep(self, name: str, files: list[str] | None = None) -> None:
+    paths = " ".join(shlex.quote(p) for p in files or self.deliverables)
     done = await self.session.exec(
         f"mkdir -p {WORK_DIR}/kept && tar -P -chf {WORK_DIR}/kept/{name}.tar {paths}",
         timeout_sec=300)
     if done.get("exit_code") != 0:
       raise RuntimeError(f"the version was not kept: {done.get('output')}"[:300])
 
-  async def restore(self, name: str) -> None:
+  async def restore(self, name: str, files: list[str] | None = None) -> None:
     done = await self.session.exec(
-        f"tar -P -xf {WORK_DIR}/kept/{name}.tar", timeout_sec=300)
+        " ".join([f"tar -P -xf {WORK_DIR}/kept/{name}.tar", *map(shlex.quote, files or [])]),
+        timeout_sec=300)
     if done.get("exit_code") != 0:
       raise RuntimeError(f"the version was not put back: {done.get('output')}"[:300])
 
@@ -635,37 +725,64 @@ class Flow:
 
   # The file check.
 
-  async def locate(self) -> list[str]:
-    """Finds the answer files when the task gives a folder or a name only."""
-    if self.folder:
-      where = f"{shlex.quote(self.folder)} -type f"
-    elif self.names:
-      match = " -o ".join(f"-name {shlex.quote(n)}" for n in self.names)
-      where = f"/ -xdev -type f \\( {match} \\) -not -path '/proc/*'"
-    else:
-      return []
+  async def search(self, command: str, seconds: int) -> list[str]:
+    """Runs a `find` that stops itself in time; notes when it was cut short."""
+    # -exec prints each match at once, so those found before the limit are kept
     done = await self.quiet(
-        f"find {where} -newer {MARKER} -print 2>/dev/null | head -n 40"
-    )
+        f"set -o pipefail; timeout -k 2 {seconds} {command}"
+        " -exec printf '%s\\n' {} \\; 2>/dev/null | head -n 40", seconds + 15)
+    if done.get("exit_code") in (124, 137, None) or done.get("timed_out"):
+      self.search_cut = True
+      await self.session.log(f"files: a search was stopped after {seconds} s")
     return [p for p in str(done.get("output") or "").splitlines()
             if p.startswith("/")]
+
+  async def locate(self) -> list[str]:
+    """Finds the answer files when the task gives a folder or a name only."""
+    self.search_cut = False
+    if self.folder:
+      return await self.search(
+          f"find {shlex.quote(self.folder)} -type f -newer {MARKER}", FIND_DISK_SEC)
+    if not self.names:
+      return []
+    named = " -o ".join(f"-name {shlex.quote(n)}" for n in self.names)
+    match = f"-type f \\( {named} \\) -newer {MARKER}"
+    work = posixpath.normpath(self.session.workdir or "/app")
+    roots = [r for r in dict.fromkeys((work, *LIKELY_ROOTS)) if r != "/"]
+    found = await self.search(
+        f"find {' '.join(map(shlex.quote, roots))} -xdev {match}", FIND_LIKELY_SEC)
+    if not set(self.names) <= {posixpath.basename(p) for p in found}:
+      skip = " -o ".join(f"-path {p}" for p in SKIP_ROOTS + LIKELY_ROOTS)
+      found += await self.search(
+          f"find / -xdev \\( {skip} \\) -prune -o {match}", FIND_DISK_SEC)
+    return list(dict.fromkeys(found))
 
   async def file_problems(self) -> list[str] | None:
     """Opens every file asked for; returns what is wrong, for the agent.
 
     `None` means that nothing was checked, which is not the same as no problem.
     """
+    missing: list[str] = []
+    self.absent = 0
     if self.folder or self.names:
       self.deliverables = await self.locate()
       if self.folder and not self.deliverables:
+        if self.search_cut:
+          return None
         return [f"MISSING {self.folder}/: the answer folder holds no file"]
       seen = {posixpath.basename(p) for p in self.deliverables}
       absent = [n for n in self.names if n not in seen]
-      # with apps, the file may exist only in the app's document store
-      if self.names and absent and not self.session.mcp_servers:
+      if absent and not self.session.mcp_servers and not self.search_cut:
         return [f"MISSING {n}: no file with this name was written" for n in absent]
+      # It may exist only in an app's document store, or where a search that ran
+      # out of time did not look, so the agent is asked, and only once.
+      home = self.session.workdir or "the working folder"
+      missing = [f"MISSING {n}: no file with this name was found in the container. Save"
+                 f" the final file in {home}, even if it is also filed in an app"
+                 for n in absent]
+      self.absent = len(missing)
     if not self.deliverables:
-      return None
+      return missing or None
     self.gate.items = [
         self.gate_item(path) for path in self.deliverables
     ]
@@ -680,8 +797,9 @@ class Flow:
             f"files: the check itself failed, try {attempt} ({exc})"[:300]
         )
     else:
+      self.absent = 0
       return None
-    return [r.line() for r in results if r.status != "PASS"]
+    return missing + [r.line() for r in results if r.status != "PASS"]
 
   @staticmethod
   def gate_item(path: str) -> Any:

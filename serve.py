@@ -28,7 +28,8 @@ conversation (up to `MAX_RUNS` total runs).
 With `PLE_ENGINE=claude` the same session runs on the Claude Code CLI instead
 (claude_cli.py, ENGINE_CLAUDE.md).
 
-`flow.Flow` runs the stages: the work, then the file check (see flow.py).
+`flow.Flow` runs the stages set by `PLE_FLOW`: the work, then the file check, and
+in some modes a review or a second conversation between them (see flow.py).
 
 Based on the kit's agy-gemini sample and on ple-agy-harness by kuotunyu, both
 Apache-2.0; changes are listed in NOTICE.
@@ -1214,7 +1215,7 @@ async def solve(session: taskbridge.Session) -> str:
           await asyncio.sleep(wait)
           prompt = RESUME
 
-      await flow.Flow(session, checks, turn, lambda: used).run()
+      await flow.Flow(session, checks, turn, lambda: used, lambda: exhausted).run()
   await session.log(f"{name}: {count} run(s), tools {dict(tools)}")
   return session.final_message or NO_ANSWER
 

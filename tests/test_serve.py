@@ -1,7 +1,10 @@
 import asyncio
+import base64
 import json
+import os
 import types
 import unittest
+from unittest import mock
 
 try:  # serve.py needs the host venv (websockets); task containers lack it
   import serve
@@ -391,6 +394,57 @@ class EagerToolCapTest(unittest.TestCase):
     d2, ind2 = serve.select_eager_servers([small, medium, large], cap=15)
     self.assertEqual([s["name"] for s, _ in d2], ["small"])
     self.assertEqual([s["name"] for s, _ in ind2], ["medium", "large"])
+
+
+@unittest.skipIf(serve is None, "serve.py dependencies are not installed")
+class LogReadTest(unittest.TestCase):
+  """PLE_LOG_READ_CHARS: the part of a read that the evaluator's record cuts."""
+
+  def read(self, data, chars=None):
+    tb, logs = serve.taskbridge, []
+
+    class FakeSession:
+      mcp_servers, workdir = [], "/app"
+
+      async def read_result(self, path):
+        return {"ok": True, "size": len(data), "truncated": False,
+                "content_b64": base64.b64encode(data).decode()}
+
+      async def log(self, text):
+        logs.append(text)
+
+    env = {k: v for k, v in os.environ.items() if k != "PLE_LOG_READ_CHARS"}
+    if chars:
+      env["PLE_LOG_READ_CHARS"] = chars
+    session = FakeSession()
+    relay = tb.Relay(session)
+    with mock.patch.dict(os.environ, env, clear=True):
+      _, _, body = asyncio.run(relay._route(
+          "POST", f"/{relay.token}/read_file", "", {}, b'{"path": "/a.txt"}'))
+      read = serve.documents.routes(serve.gate.Gate(session))["tools/read"]
+      extracted = asyncio.run(read({"path": "/a.txt"}))
+    self.assertEqual(base64.b64decode(json.loads(body)["content_b64"]), data)
+    return logs, extracted["text"] if extracted["ok"] else ""
+
+  def test_default_logs_no_text(self):
+    for chars in (None, "20000", "5000", "many"):
+      logs, _ = self.read(b"row\n" * 15000, chars)
+      self.assertEqual([x for x in logs if x.startswith("read ")], [], chars)
+
+  def test_more_is_logged_in_parts_up_to_the_limit(self):
+    data = "".join(f"{n:07d}\n" for n in range(9000))  # 72,000 characters
+    logs, text = self.read(data.encode(), "50000")
+    self.assertTrue(all(len(x) <= serve.taskbridge.LOG_CHARS for x in logs))
+    parts = [x.partition("\n") for x in logs if x.startswith("read ")]
+    raw = "".join(b for h, _, b in parts if h.endswith("of 72000"))
+    # raw starts where the evaluator's own record ends; extracted text at 0
+    self.assertTrue(raw.startswith(data[19900:50000]))
+    shown = raw[30100:] or "".join(b for h, _, b in parts if not h.endswith("of 72000"))
+    self.assertEqual(shown, text[:50000])
+
+  def test_binary_files_are_not_logged(self):
+    logs, _ = self.read(b"\x00\x01" * 20000, "100000")
+    self.assertEqual([x for x in logs if x.startswith("read ")], [])
 
 
 if __name__ == "__main__":

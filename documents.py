@@ -45,6 +45,7 @@ from typing import Any, Callable
 import deliverables
 import gate
 import installed
+import taskbridge
 
 try:
   import openpyxl  # pylint: disable=g-import-not-at-top
@@ -829,6 +830,7 @@ def routes(checks: gate.Gate) -> dict[str, Any]:
           "error": f"{path} could not be read ({type(exc).__name__}: {exc})"[:500],
       }
     await installed.log(checks.session, f"read {path}: {summary}"[:500])
+    await taskbridge.log_read(checks.session, path, text)
     return {"ok": True, "text": text}
 
   return {"tools/read": read}

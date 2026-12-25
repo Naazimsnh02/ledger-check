@@ -9,7 +9,9 @@ engine and `submission.yaml` is not touched.
 | Variable | Default | Meaning |
 |---|---|---|
 | `PLE_ENGINE` | `agy` | `agy` or `claude`; any other value is refused |
-| `PLE_FLOW` | `v2` | `v2` (all stages) or `plain` (one work turn, then the file check with at most 2 returns); both engines |
+| `PLE_FLOW` | `v2` | `v2` (all stages), `plain` (one work turn, then the file check with at most 2 returns) or `plain2` (`plain` with extra working rules and one finish review before the file check); both engines |
+| `PLE_REVIEW` | on | `0` leaves the finish review out of `plain2` |
+| `PLE_LOG_READ_CHARS` | `20000` | characters of each file or document read that reach the log. The evaluator's own record stops at 20,000; above that the rest goes out as `read <path>: characters a-b` log lines. The run log is bounded, so a very high value can push other lines out |
 | `CLAUDE_BIN` | `/opt/harness/bin/claude` | the CLI |
 | `CLAUDE_MODEL` | `claude-opus-5-5` | `--model` |
 | `CLAUDE_EFFORT` | `high` | `--effort` |

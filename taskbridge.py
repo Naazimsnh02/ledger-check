@@ -74,6 +74,33 @@ MAX_BODY = 64 << 20
 # PLE_MCP_MAX_TEXT). Looser than the harness's own tools (flow.THRIFT_MAX_TEXT):
 # an app is often the only way to read its data, so only runaway results are cut.
 DEFAULT_MCP_MAX_TEXT = 40_000
+# The evaluator keeps this much of one log message and of one tool result.
+LOG_CHARS = 20_000
+
+
+def log_read_chars() -> int:
+  """Characters of each tool read that reach the log (`PLE_LOG_READ_CHARS`)."""
+  try:
+    return int(os.environ.get("PLE_LOG_READ_CHARS") or LOG_CHARS)
+  except ValueError:
+    return LOG_CHARS
+
+
+async def log_read(session: Any, path: Any, text: str, start: int = 0) -> None:
+  """Logs a read's text from `start` in parts, for audits.
+
+  Does nothing unless `PLE_LOG_READ_CHARS` is over `LOG_CHARS`: the evaluator
+  cuts its own record of a result there, so more has to go out as log lines.
+  """
+  limit = log_read_chars()
+  if limit <= LOG_CHARS:
+    return
+  size = LOG_CHARS - 1000  # room for the header line
+  end = min(len(text), limit)
+  for at in range(start, end, size):
+    stop = min(at + size, end)
+    await session.log(f"read {str(path)[:500]}: characters {at}-{stop} of"
+                      f" {len(text)}\n{text[at:stop]}")
 
 
 def mcp_max_text(override: int | None = None) -> int:
@@ -614,7 +641,7 @@ class Session:
       text: Log message string.
     """
     with contextlib.suppress(ConnectionClosed):
-      await self.send({"type": "log", "text": text[:20000]})
+      await self.send({"type": "log", "text": text[:LOG_CHARS]})
 
   async def usage(
       self,
@@ -1064,6 +1091,12 @@ class Relay:
         )
       elif route == "read_file":
         result = await self.session.read_result(fields.get("path"))
+        if result.get("ok") and log_read_chars() > LOG_CHARS:
+          data = base64.b64decode(result.get("content_b64") or "")
+          if b"\x00" not in data[:8192]:
+            # the evaluator's record has the start, after a short size line
+            await log_read(self.session, fields.get("path"),
+                           data.decode("utf-8", "replace"), LOG_CHARS - 100)
       else:
         # the evaluator requires it too; "" writes an empty file
         encoded = fields.get("content_b64")
