@@ -8,5 +8,14 @@ It contains modified code from these Apache-2.0 projects:
   taskbridge.py; the deliverable path rules and basic rules in flow.py; tests.
   Changed here: its account token copy, feedback, preparation, gate and review
   mechanisms are removed.
-- abdurmasood/ple: documents.py, views.py, deliverables.py, gate.py and
-  installed.py, unchanged except that they are served to agy through task_mcp.py.
+- abdurmasood/ple: the document readers, page and drawing views, file checks,
+  relay utilities and installed-software summary in documents.py, views.py,
+  deliverables.py, gate.py and installed.py. Changed here: they are served
+  through task_mcp.py; documents.py marks what a shortened read left out;
+  views.py adds source tracking and
+  close-up tiles of large pages; gate.py handles office apps and read-only
+  conversations; installed.py feeds the first prompt.
+
+Files taken from these projects keep their original copyright headers. Each
+has been modified for this harness in 2026; the git history records the
+changes.

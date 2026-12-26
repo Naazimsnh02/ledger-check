@@ -133,8 +133,7 @@ script, no review by the agent itself. Around the work turn:
 4. The agent gets one turn on the defects and misses. The files are put back when one is
    lost or broken, or when more labels are missing than before.
 
-Then come the file rounds of `plain`. Every step writes a `lean:` line to the log. Details:
-`research/notes/41_lean_build.md`.
+Then come the file rounds of `plain`. Every step writes a `lean:` line to the log.
 
 ## `PLE_FLOW=plain5`
 
@@ -228,8 +227,10 @@ Unit tests only (`tests/test_engine_claude.py`, `tests/test_flow_stages.py`): qu
 and service errors (wording from Claude Code's error documentation, not a recorded limit),
 restart after a lost session, app servers, environment, plain flow, unchanged `agy` command.
 
-Not run in competition mode: anything on Linux or in a container, the install block, the
-real model gateway or the kit's proxy (including the beta features the CLI asks for).
+Competition mode on Linux: `kit check --cancel-test --rebuild` passes on the submitted
+commit (build with the install block, model, listen, smoke, MCP and cancel), and four
+full dev-task runs on three tasks went through the competition container and the kit's
+proxy with a supplied key.
 
 ## Known risks
 
@@ -239,4 +240,5 @@ real model gateway or the kit's proxy (including the beta features the CLI asks 
   refresh was not tested; start with few tasks at once.
 - Claude Code's own system prompt stays in place under ours (`--append-system-prompt`).
 - The binary is about 330 MB. Stream format and flags can change with another version.
-- Check that the subscription's terms allow the planned automated use.
+- Subscription sign-in is a development convenience only; evaluation uses the supplied
+  endpoint and key.
