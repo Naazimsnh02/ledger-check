@@ -551,7 +551,7 @@ class Flow:
       return None
     # a short task (the evaluator's smoke test allows 600 s) keeps a quarter of
     # its time for the file check, not the full reserve, or no turn could start
-    keep = min(RESERVE_SEC / 3, left / 4)
+    keep = RESERVE_SEC / 3 if left - RESERVE_SEC / 3 >= 120 else left / 4
     return max(90, min(left * part, left - keep))
 
   def opening(self) -> str:
