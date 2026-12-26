@@ -454,7 +454,8 @@ class Flow:
     # lean: the checker's list, out of the agent's reach, what the apps hold, and how far
     # the audit got (for replay.py).
     self.sealed: dict[str, list[dict[str, str]]] | None = None
-    self.held = ""
+    self.apps_held = ""  # what the apps hold, as surveyed at the start
+    self.held = 0  # failing checks a new script dropped; a count, never the survey text
     self.steps: dict[str, str] = {}
     self.compactions = compactions
     self.compactions_met = self.compact_turns = 0
@@ -768,7 +769,7 @@ class Flow:
     if self.session.mcp_servers:
       held = await self.guarded("apps", self.office.survey())
       if held:
-        self.held = held
+        self.apps_held = held
         path = f"{WORK_DIR}/apps.txt"
         await self.guarded("apps", self.session.write_file(
             path, self.office.text(room=None).encode()))
@@ -1041,7 +1042,7 @@ class Flow:
     own = f"{REVIEWER_DIR}/requirements.json"
     data, said = await self.ask_reader(lean.list_prompt(
         self.session.instruction, self.reads.sources, REVIEWER_DIR, own, int(budget // 60),
-        self.held), own, budget)
+        self.apps_held), own, budget)
     # an output kept there may show the list; nobody else has run a command yet
     await self.quiet(f"rm -rf {SHELL_OUT_DIR}")
     self.sealed, notes = lean.validate(lean.load(data, said))

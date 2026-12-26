@@ -612,6 +612,14 @@ class Office(Base):
     self.assertTrue(any(x.startswith("apps: 1 of 1 app(s)") for x in s.logs))
     self.assertIn(b"Basis", s.files["/tmp/ple/apps.txt"])
 
+  def test_a_revision_with_apps_counts_checks(self):
+    # the survey text once shared a name with the count of held checks: int + str
+    # the first turn after the work changes a file, so the counts are compared
+    s, _ = self.go({MEMO: b"ok", SCRIPT: script("ok", "beam")}, {MEMO: b"ok beam"},
+                   session=Store())
+    self.assertTrue(any(x.startswith("apps: 1 of 1 app(s)") for x in s.logs))
+    self.assertIn("checks: after review, 2 run, 0 failed; kept", s.logs)
+
   def test_nothing_to_list(self):
     for store in (Store([tool("do_it")]), Box(TASK, servers=[{"name": "store"}])):
       s, calls = self.go({SCRIPT: script("ok")}, session=store)
