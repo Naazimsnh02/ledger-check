@@ -23,25 +23,33 @@ C... and rows 1, 2, 3.... With a region, such as the cell "C4", the block
 "C4:E5", a box of fractions "0.6,0.7,1,1" or "bottom-right", it renders only
 that part at a higher resolution, so small text such as a dimension on a
 drawing can be read. Nothing is written in the task's container.
+
+`view_tiles` (relay route `tools/view_tiles`) shows a page, or a region of it, as
+overlapping close-ups at about its native resolution, `MAX_TILES` a call.
+Each is rendered or cropped on its own, never cut from a whole page at full zoom.
 """
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import dataclasses
 import io
+import math
 import posixpath
 import re
+import threading
 from typing import Any
 
 import documents
 import gate
 import installed
+import taskbridge
 
 try:
-  from PIL import Image, ImageDraw, ImageFont, ImageOps  # pylint: disable=g-import-not-at-top
+  from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps  # pylint: disable=g-import-not-at-top
 except ImportError:  # the tests of other parts may run without it
-  Image = ImageDraw = ImageFont = ImageOps = None
+  Image = ImageChops = ImageDraw = ImageFont = ImageOps = None
 try:
   import pypdfium2  # pylint: disable=g-import-not-at-top
 except ImportError:
@@ -61,6 +69,21 @@ MAX_SCALE = 12.0
 MAX_UPSCALE = 3.0
 # A picture is sent as PNG, or as JPEG when the PNG would be larger than this.
 MAX_BYTES = 3_500_000
+# Close-up tiles: the most in one reply and in a grid's row or column, the share
+# of a tile that its neighbour repeats, and how far a tile may be scaled down
+# before the grid gets another row or column.
+MAX_TILES = 9
+MAX_GRID = 26
+OVERLAP = 0.12
+TILE_SQUEEZE = 1.1
+# All tiles of a reply together keep to MAX_BYTES, so one takes a third at most.
+TILE_BYTES = MAX_BYTES // 3
+# What counts as a PDF page's native resolution: this for drawn content, and that
+# of the scan, up to a limit, for a page made of pictures alone.
+PDF_DPI = 192
+MAX_SCAN_DPI = 300
+# A whole page scaled down by more than this says so.
+SMALL_TEXT = 1.5
 IMAGES = frozenset(".png .jpg .jpeg .gif .webp .bmp .tif .tiff".split())
 NAMED = {
     "top-left": (0.0, 0.0, 0.5, 0.5),
@@ -203,17 +226,17 @@ def _rgb(picture):
   return picture.convert("RGB")
 
 
-def encode(picture) -> tuple[bytes, str]:
-  """PNG bytes, or JPEG when the PNG is over `MAX_BYTES`, and the MIME type."""
+def encode(picture, most: int = MAX_BYTES) -> tuple[bytes, str]:
+  """PNG bytes, or JPEG when the PNG is over `most` bytes, and the MIME type."""
   while True:
     out = io.BytesIO()
     picture.save(out, "PNG")
-    if out.tell() <= MAX_BYTES:
+    if out.tell() <= most:
       return out.getvalue(), "image/png"
     for quality in (88, 75):
       out = io.BytesIO()
       picture.save(out, "JPEG", quality=quality)
-      if out.tell() <= MAX_BYTES:
+      if out.tell() <= most:
         return out.getvalue(), "image/jpeg"
     picture = picture.resize(
         (max(1, picture.width * 3 // 4), max(1, picture.height * 3 // 4)),
@@ -234,8 +257,35 @@ def _grid_note(columns: int, rows: int) -> str:
   )
 
 
-def _pdf(data: bytes, page: int, region: str | None) -> tuple[Any, str]:
-  """Renders a PDF page, whole with the grid or one region of it."""
+def _scaled_note(factor: float, native: str, closer: str) -> str:
+  """The sentence for a whole page shown much smaller than it is, or nothing."""
+  if factor <= SMALL_TEXT:
+    return ""
+  return (f" It is scaled down about {factor:.1f}x from {native}, so small text may be"
+          f" unreadable at this size; {closer}.")
+
+
+def _pdf_dpi(pg) -> float:
+  """A PDF page's native resolution (see `PDF_DPI`)."""
+  try:
+    pixels = area = 0.0
+    for item in pg.get_objects(max_depth=1):
+      if item.type != pypdfium2.raw.FPDF_PAGEOBJ_IMAGE:
+        return PDF_DPI
+      wide, high = item.get_px_size()
+      left, bottom, right, top = item.get_bounds()
+      pixels += wide * high
+      area += (right - left) * (top - bottom)
+    width, height = pg.get_size()
+    if pixels > 0 and area >= width * height / 2:
+      return min(MAX_SCAN_DPI, 72 * math.sqrt(pixels / area))
+  except Exception:  # pylint: disable=broad-exception-caught
+    pass  # an odd object: the page is still shown
+  return PDF_DPI
+
+
+def _open_pdf(data: bytes, page: int) -> tuple[Any, Any, str]:
+  """The PDF, its page `page` and the line that names it; the caller closes both."""
   if pypdfium2 is None:
     raise documents.Unreadable("the harness has no PDF renderer (pypdfium2)")
   try:
@@ -252,21 +302,38 @@ def _pdf(data: bytes, page: int, region: str | None) -> tuple[Any, str]:
           f" page{'s' if count != 1 else ''}"
       )
     pg = pdf[page - 1]
+    width, height = pg.get_size()
+    return pdf, pg, f"page {page} of {count}, {width / 72:.1f} x {height / 72:.1f} in."
+  except BaseException:
+    pdf.close()
+    raise
+
+
+def _pdf_part(pg, box: Box) -> tuple[Any, float]:
+  """Renders `box` of a PDF page alone, and the scale it took."""
+  width, height = pg.get_size()
+  x0, y0, x1, y1 = box
+  scale = min(MAX_SCALE, MAX_EDGE / max((x1 - x0) * width, (y1 - y0) * height))
+  crop = (x0 * width, (1 - y1) * height, (1 - x1) * width, y0 * height)
+  return _rgb(pg.render(scale=scale, crop=crop).to_pil()), scale
+
+
+def _pdf(data: bytes, page: int, region: str | None, closer: str) -> tuple[Any, str]:
+  """Renders a PDF page, whole with the grid or one region of it."""
+  pdf, pg, head = _open_pdf(data, page)
+  try:
     try:
       width, height = pg.get_size()
       columns, rows = grid(width, height)
       box = parse_region(region, columns, rows)
-      size = f"{width / 72:.1f} x {height / 72:.1f} in"
-      head = f"page {page} of {count}, {size}."
       if box is None:
         scale = (MAX_EDGE - 2 * MARGIN) / max(width, height)
         picture = with_grid(_rgb(pg.render(scale=scale).to_pil()), columns, rows)
-        return picture, f"{head} {_grid_note(columns, rows)}"
+        dpi = _pdf_dpi(pg)
+        note = _scaled_note(dpi / (scale * 72), f"{dpi:.0f} dpi", closer)
+        return picture, f"{head} {_grid_note(columns, rows)}{note}"
       x0, y0, x1, y1 = _padded(box)
-      scale = min(MAX_SCALE, MAX_EDGE / max((x1 - x0) * width,
-                                            (y1 - y0) * height))
-      crop = (x0 * width, (1 - y1) * height, (1 - x1) * width, y0 * height)
-      picture = _rgb(pg.render(scale=scale, crop=crop).to_pil())
+      picture, scale = _pdf_part(pg, (x0, y0, x1, y1))
       most = " (the most the harness zooms)" if scale >= MAX_SCALE else ""
       return picture, (
           f"{head} Region {region.strip()} ({_where((x0, y0, x1, y1))}) at"
@@ -278,8 +345,8 @@ def _pdf(data: bytes, page: int, region: str | None) -> tuple[Any, str]:
     pdf.close()
 
 
-def _image(data: bytes, frame: int, region: str | None) -> tuple[Any, str]:
-  """Opens an image, whole with the grid or one region of it, zoomed."""
+def _open_image(data: bytes, frame: int) -> tuple[Any, str]:
+  """Opens an image, upright and in its own colour mode, and the line that names it."""
   if Image is None:
     raise documents.Unreadable("the harness has no image reader (Pillow)")
   try:
@@ -291,7 +358,9 @@ def _image(data: bytes, frame: int, region: str | None) -> tuple[Any, str]:
           f" frame{'s' if frames != 1 else ''}"
       )
     picture.seek(frame - 1)
-    picture = _rgb(ImageOps.exif_transpose(picture))
+    picture.load()
+    if picture.getexif().get(0x0112, 1) != 1:  # turned by its orientation tag
+      picture = ImageOps.exif_transpose(picture)
   except ValueError:
     raise
   except Exception as exc:  # pylint: disable=broad-exception-caught
@@ -299,11 +368,18 @@ def _image(data: bytes, frame: int, region: str | None) -> tuple[Any, str]:
         f"it does not open as an image ({type(exc).__name__}: {exc})"[:300]
     ) from None
   width, height = picture.size
-  columns, rows = grid(width, height)
-  box = parse_region(region, columns, rows)
-  head = f"{width} x {height} px" + (
+  return picture, f"{width} x {height} px" + (
       f", frame {frame} of {frames}" if frames > 1 else ""
   ) + "."
+
+
+def _image(data: bytes, frame: int, region: str | None, closer: str) -> tuple[Any, str]:
+  """Opens an image, whole with the grid or one region of it, zoomed."""
+  picture, head = _open_image(data, frame)
+  picture = _rgb(picture)
+  width, height = picture.size
+  columns, rows = grid(width, height)
+  box = parse_region(region, columns, rows)
   if box is None:
     fit = min(1.0, (MAX_EDGE - 2 * MARGIN) / max(width, height))
     if fit < 1:
@@ -311,7 +387,8 @@ def _image(data: bytes, frame: int, region: str | None) -> tuple[Any, str]:
           (max(1, round(width * fit)), max(1, round(height * fit))),
           Image.LANCZOS,
       )
-    return with_grid(picture, columns, rows), f"{head} {_grid_note(columns, rows)}"
+    note = _scaled_note(1 / fit, f"{width} x {height} px", closer)
+    return with_grid(picture, columns, rows), f"{head} {_grid_note(columns, rows)}{note}"
   x0, y0, x1, y1 = _padded(box)
   left, top = round(x0 * width), round(y0 * height)
   right = max(left + 1, round(x1 * width))
@@ -329,8 +406,24 @@ def _image(data: bytes, frame: int, region: str | None) -> tuple[Any, str]:
   )
 
 
+def _is_pdf(path: str, data: bytes) -> bool:
+  """Whether the file is a PDF rather than an image; raises if it is neither."""
+  if not data:
+    raise documents.Unreadable("the file is empty")
+  ext = posixpath.splitext(path.lower())[1]
+  if ext == ".pdf" or data[:5] == b"%PDF-":
+    return True
+  if ext in IMAGES or ext == "":
+    return False
+  raise documents.Unreadable(
+      "view shows PDF pages and images (PNG, JPEG, GIF, WebP, BMP, TIFF);"
+      " read_document reads the text of other documents"
+  )
+
+
 def view(
-    path: str, data: bytes, page: int = 1, region: str | None = None
+    path: str, data: bytes, page: int = 1, region: str | None = None,
+    tiles: bool = False,
 ) -> tuple[str, bytes, str]:
   """Renders a PDF page or an image for the agent.
 
@@ -339,6 +432,7 @@ def view(
     data: The file's bytes.
     page: The PDF page, or the image's frame, from 1.
     region: The part to zoom into (see `parse_region`), or None for all.
+    tiles: Whether the agent has `view_tiles`, for the note on a scaled-down page.
 
   Returns:
     A line about what is shown, the picture's bytes and its MIME type.
@@ -347,30 +441,206 @@ def view(
     documents.Unreadable: If the file is not a PDF or an image it can open.
     ValueError: If the page or the region is not understood.
   """
-  if not data:
-    raise documents.Unreadable("the file is empty")
-  ext = posixpath.splitext(path.lower())[1]
-  if ext == ".pdf" or data[:5] == b"%PDF-":
+  closer = "zoom in with region for close-ups"
+  if tiles:
+    closer = ("close-up tiles are available with "
+              + taskbridge.next_call("view_tiles", path=path, page=page))
+  if _is_pdf(path, data):
     with documents.PDFIUM:
-      picture, text = _pdf(data, page, region)
-  elif ext in IMAGES or ext == "":
-    picture, text = _image(data, page, region)
+      picture, text = _pdf(data, page, region, closer)
   else:
-    raise documents.Unreadable(
-        "view shows PDF pages and images (PNG, JPEG, GIF, WebP, BMP, TIFF);"
-        " read_document reads the text of other documents"
-    )
+    picture, text = _image(data, page, region, closer)
   image, mime = encode(picture)
   return f"{path}: {text}", image, mime
 
 
+def _lean(picture):
+  """An RGB picture in grey when it holds no colour: the same pixels, fewer bytes."""
+  red, green, blue = picture.split()
+  if (ImageChops.difference(red, green).getbbox()
+      or ImageChops.difference(green, blue).getbbox()):
+    return picture
+  return green
+
+
+def _split(length: float) -> int:
+  """How many overlapping tiles keep `length` native pixels about that size."""
+  most = MAX_EDGE * TILE_SQUEEZE
+  if length <= most:
+    return 1
+  return min(MAX_GRID, 1 + math.ceil((length / most - 1) / (1 - OVERLAP) - 1e-9))
+
+
+def parse_tiles(text: str | None) -> tuple[int, int] | None:
+  """Reads a tile grid such as "3x2" (columns x rows), or None to choose one."""
+  if not (text or "").strip():
+    return None
+  match = re.fullmatch(r"\s*(\d{1,4})\s*[xX\u00d7,]\s*(\d{1,4})\s*", text)
+  if match and all(1 <= int(n) <= MAX_GRID for n in match.groups()):
+    return int(match[1]), int(match[2])
+  raise ValueError(
+      f'grid "{text}" is not understood: give columns x rows, such as "3x2", each'
+      f" from 1 to {MAX_GRID}"
+  )
+
+
+def spread(start: float, end: float, count: int) -> list[tuple[float, float]]:
+  """`count` equal spans from `start` to `end`, each repeating `OVERLAP` of the last."""
+  size = (end - start) / (1 + (count - 1) * (1 - OVERLAP))
+  step = size * (1 - OVERLAP)
+  spans = [(start + i * step, start + i * step + size) for i in range(count)]
+  spans[-1] = (spans[-1][0], end)
+  return spans
+
+
+@dataclasses.dataclass(frozen=True)
+class Tile:
+  """One close-up: its caption, picture and MIME type, and the line for `Reads.view`."""
+
+  text: str
+  image: bytes
+  mime: str
+  noted: str
+
+
+_ONE_IMAGE = threading.Lock()  # tiles hold one decoded image in memory at a time
+
+
+def _tiles(
+    path: str, head: str, width: float, height: float, cut: Any, page: int,
+    region: str | None, asked: tuple[int, int] | None, offset: int
+) -> tuple[str, list[Tile], str]:
+  """The tiles from number `offset` on, as many as one reply holds.
+
+  Args:
+    path: The file's path, as the agent gave it.
+    head: The line that names the page.
+    width: The page's native width in pixels.
+    height: The page's native height in pixels.
+    cut: Gives a box's picture and the words for its size.
+    page: The page or frame, for the next call.
+    region: The part to show, as the agent gave it.
+    asked: The grid the agent asked for, as columns and rows.
+    offset: The first tile to show, from 1.
+  """
+  box = parse_region(region, *grid(width, height))
+  x0, y0, x1, y1 = _padded(box) if box else (0.0, 0.0, 1.0, 1.0)
+  columns, rows = asked or (
+      _split((x1 - x0) * width), _split((y1 - y0) * height))
+  total = columns * rows
+  if not 1 <= offset <= total:
+    raise ValueError(
+        f"offset {offset} is outside the tiles, which are numbered 1-{total}")
+  across, down = spread(x0, x1, columns), spread(y0, y1, rows)
+  shown: list[Tile] = []
+  used = 0
+  for n in range(offset, min(total, offset + MAX_TILES - 1) + 1):
+    r, c = divmod(n - 1, columns)
+    part = (across[c][0], down[r][0], across[c][1], down[r][1])
+    picture, size = cut(part)
+    image, mime = encode(_lean(picture), TILE_BYTES)
+    if shown and used + len(image) > MAX_BYTES:
+      break
+    used += len(image)
+    beside = [f"r{r + 1 + dr}c{c + 1 + dc} ({side})" for side, dr, dc in (
+        ("left", 0, -1), ("right", 0, 1), ("above", -1, 0), ("below", 1, 0))
+              if 0 <= r + dr < rows and 0 <= c + dc < columns]
+    bounds = ",".join(f"{v:.4f}".rstrip("0").rstrip(".") for v in part)
+    caption = (
+        f'Tile r{r + 1}c{c + 1}, number {n} of {total}: row {r + 1} of {rows}, column'
+        f' {c + 1} of {columns}, region "{bounds}" ({_where(part)}), {size}.'
+        + (f" Overlaps {', '.join(beside)}." if beside else ""))
+    shown.append(Tile(caption, image, mime, f"{path}: {head} {caption}"))
+  guide = (
+      "Items in the overlap bands appear in two tiles (up to four at a corner), so count"
+      " by position, not by tile." if total > 1 else
+      "One tile covers all of it at this size, so nothing appears twice.")
+  what = f"Region {region.strip()}" if box else "The whole page"
+  text = (
+      f"{guide}\n{path}: {head} {what} in {total} close-up tile{'s' if total > 1 else ''},"
+      f" {columns} column{'s' if columns > 1 else ''} x {rows} row{'s' if rows > 1 else ''},"
+      " numbered along each row from the top-left. A tile's region can be given to view or"
+      " view_tiles to look closer.")
+  end = offset + len(shown) - 1
+  if end == total:
+    more = f"[tiles {offset}-{total} of {total}: the last]" if offset > 1 else ""
+  else:
+    call = {"path": path, "page": page, **({"region": region} if box else {}),
+            "grid": f"{columns}x{rows}", "offset": end + 1}
+    more = taskbridge.shortened(
+        f"tiles {offset}-{end} of {total}", taskbridge.next_call("view_tiles", **call)
+    ).strip()
+  return text, shown, more
+
+
+def view_tiles(
+    path: str, data: bytes, page: int = 1, region: str | None = None,
+    tiles: str | None = None, offset: int = 1,
+) -> tuple[str, list[Tile], str]:
+  """Shows a PDF page or an image as overlapping close-ups.
+
+  Args:
+    path: The file's path, as the agent gave it.
+    data: The file's bytes.
+    page: The PDF page, or the image's frame, from 1.
+    region: The part to show (see `parse_region`), or None for all.
+    tiles: Columns x rows, such as "3x2"; None chooses them so that a tile keeps
+      about the page's native resolution.
+    offset: The first tile to show, from 1 and along each row.
+
+  Returns:
+    The lines about them all, the tiles, and the line with the next call, if any.
+
+  Raises:
+    documents.Unreadable: If the file is not a PDF or an image it can open.
+    ValueError: If an argument is not understood.
+  """
+  asked = parse_tiles(tiles)
+  if _is_pdf(path, data):
+    with documents.PDFIUM:
+      pdf, pg, head = _open_pdf(data, page)
+      try:
+        dots = _pdf_dpi(pg) / 72
+        width, height = pg.get_size()
+
+        def render(part: Box) -> tuple[Any, str]:
+          picture, scale = _pdf_part(pg, part)
+          return picture, f"at {scale * 72:.0f} dpi"
+
+        return _tiles(path, head, width * dots, height * dots, render, page, region,
+                      asked, offset)
+      finally:
+        pg.close()
+        pdf.close()
+  with _ONE_IMAGE:
+    whole, head = _open_image(data, page)
+    width, height = whole.size
+
+    def crop(part: Box) -> tuple[Any, str]:
+      left, top = int(part[0] * width), int(part[1] * height)
+      right = min(width, max(left + 1, math.ceil(part[2] * width)))
+      bottom = min(height, max(top + 1, math.ceil(part[3] * height)))
+      picture = _rgb(whole.crop((left, top, right, bottom)))
+      wide, high = picture.size
+      factor = min(MAX_UPSCALE, MAX_EDGE / max(wide, high))
+      if factor < 1 or factor >= 1.5:  # nearly native size: left as it is
+        picture = picture.resize(
+            (max(1, round(wide * factor)), max(1, round(high * factor))), Image.LANCZOS)
+      else:
+        factor = 1.0
+      return picture, f"{wide} x {high} px shown at {factor:.2f}x"
+
+    return _tiles(path, head, width, height, crop, page, region, asked, offset)
+
+
 def routes(checks: gate.Gate, reads: Any = None) -> dict[str, Any]:
-  """The relay route of the `view` tool, for `gate.GateRelay`.
+  """The relay routes of the `view` and `view_tiles` tools, for `gate.GateRelay`.
 
   `reads` (sources.Reads, the plain3 flow) notes what was shown.
   """
 
-  async def show(fields: dict[str, Any]) -> dict[str, Any]:
+  async def ask(tool: str, fields: dict[str, Any], render: Any) -> Any:
+    """`render(path, data, page, region)` on the file asked for, or the error's reply."""
     path = str(fields.get("path") or "").strip()
     region = fields.get("region")
     region = str(region) if region not in (None, "") else None
@@ -386,26 +656,35 @@ def routes(checks: gate.Gate, reads: Any = None) -> dict[str, Any]:
         if reason.startswith(gate.TOO_LARGE):
           reason = "it is too large for the harness to copy"
         raise documents.Unreadable(reason or "there is no file there")
-      text, image, mime = await asyncio.to_thread(view, path, data, page, region)
+      result = await asyncio.to_thread(render, path, data, page, region)
     except (documents.Unreadable, ValueError) as exc:
-      await installed.log(checks.session, f"view {path}: failed: {exc}"[:500])
+      await installed.log(checks.session, f"{tool} {path}: failed: {exc}"[:500])
       return {"ok": False, "error": f"{path}: {exc}"}
     except Exception as exc:  # pylint: disable=broad-exception-caught
       await installed.log(
-          checks.session, f"view {path}: failed: {type(exc).__name__}: {exc}"[:500]
+          checks.session, f"{tool} {path}: failed: {type(exc).__name__}: {exc}"[:500]
       )
       return {
           "ok": False,
           "error": f"{path} could not be shown ({type(exc).__name__}: {exc})"[:500],
       }
+    size = (f"{len(result[1])} tiles, {sum(len(t.image) for t in result[1]):,} bytes"
+            if tool == "view_tiles" else f"{len(result[1]):,} bytes {result[2]}")
     await installed.log(
         checks.session,
-        f"view {path}: page {page}, region {region or 'all'}, {len(image):,}"
-        f" bytes {mime}"[:500],
+        f"{tool} {path}: page {page}, region {region or 'all'}, {size}"[:500],
     )
     if reads is not None:
-      reads.view(path, text)
+      for line in ([t.noted for t in result[1]] if tool == "view_tiles" else [result[0]]):
+        reads.view(path, line)
       await reads.save()
+    return result
+
+  async def show(fields: dict[str, Any]) -> dict[str, Any]:
+    result = await ask("view", fields, lambda *a: view(*a, tiles=bool(fields.get("tiles"))))
+    if isinstance(result, dict):
+      return result
+    text, image, mime = result
     return {
         "ok": True,
         "text": text,
@@ -413,4 +692,23 @@ def routes(checks: gate.Gate, reads: Any = None) -> dict[str, Any]:
         "mime": mime,
     }
 
-  return {"tools/view": show}
+  async def show_tiles(fields: dict[str, Any]) -> dict[str, Any]:
+    offset = fields.get("offset")
+    try:
+      offset = 1 if offset in (None, "") else int(offset)
+    except (TypeError, ValueError):
+      return {"ok": False, "error": f"offset must be a number, not {offset!r}"}
+    tiles = str(fields.get("grid") or "") or None
+    result = await ask("view_tiles", fields, lambda *a: view_tiles(*a, tiles, offset))
+    if isinstance(result, dict):
+      return result
+    text, shown, more = result
+    return {
+        "ok": True,
+        "text": text,
+        "tiles": [{"text": t.text, "image_b64": base64.b64encode(t.image).decode(),
+                   "mime": t.mime} for t in shown],
+        "more": more,
+    }
+
+  return {"tools/view": show, "tools/view_tiles": show_tiles}

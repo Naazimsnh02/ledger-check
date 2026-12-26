@@ -907,8 +907,10 @@ async def configure(
     bridge = f"task{n}"
   mode = flow.flow_mode()
   registers = "register" in flow.p5()
+  tiles = (os.environ.get("PLE_TILES") or ("1" if mode == "plain5" else "0")) == "1"
   task_tools = (TASK_TOOLS + (CLAUSE_TOOLS if mode in ("plain4", "plain5") else ())
-                + (REGISTER_TOOLS if registers else ()))
+                + (REGISTER_TOOLS if registers else ())
+                + (("view_tiles",) if tiles else ()))
   discovered: list[tuple[dict[str, Any], list[str]]] = []
   unavailable = []
   for server, names in zip(session.mcp_servers, await discover(session)):
@@ -940,6 +942,7 @@ async def configure(
       **({"TASK_PAGED": "1"} if flow.paged_mode() else {}),
       **({"TASK_WHOLE": "1"} if mode in ("plain4", "plain5") else {}),
       **({"TASK_REGISTER": "1"} if registers else {}),
+      **({"TASK_TILES": "1"} if tiles else {}),
       **(
           {
               "TASK_INDIRECT_SERVERS": json.dumps(
