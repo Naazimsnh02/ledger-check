@@ -54,6 +54,8 @@ PAGED = os.environ.get("TASK_PAGED") == "1"
 WHOLE = os.environ.get("TASK_WHOLE") == "1"
 # Set beside them in the plain5 flow: the tools of regtools.py.
 REGISTER = os.environ.get("TASK_REGISTER") == "1"
+# Set by serve.py when `view_tiles` is offered (views.py).
+TILES = os.environ.get("TASK_TILES") == "1"
 MAX_READ = 10_000_000  # bytes; the evaluator returns no more of one file
 MAX_IMAGE = 5 << 20
 MAX_EXPANDED = 64 << 20
@@ -344,6 +346,28 @@ REGISTER_TOOLS = [
         ),
     },
 ]
+TILES_TOOL = {
+    "name": "view_tiles",
+    "description": (
+        "See a large PDF page or image from the task container as overlapping close-up"
+        " tiles at about its native resolution. Use it when a whole-page view is too"
+        " coarse: to read small labels, notes and dimensions, or to count or list items"
+        " over a full drawing sheet. Returns at most 9 tiles, each with its row, column"
+        " and region, and gives the exact call for the next ones."
+    ),
+    "inputSchema": _schema(
+        {
+            "path": {"type": "string"},
+            "page": {"type": "integer", "description": "from 1"},
+            "region": {"type": "string", "description": (
+                "only this part, given as for view; the whole page without it")},
+            "grid": {"type": "string", "description": (
+                'columns x rows, e.g. "3x2"; chosen from the page\'s size without it')},
+            "offset": {"type": "integer", "description": "first tile to show, from 1"},
+        },
+        ["path"],
+    ),
+}
 MARKER_NOTE = (
     " A result that was shortened ends with a [SHORTENED: ...] line that gives the"
     " exact call for the next part."
@@ -392,6 +416,7 @@ def available_tools() -> list[dict[str, Any]]:
   """Returns the MCP tools exposed by this bridge server."""
   tools = TOOLS + APP_TOOLS if INDIRECT_SERVERS else TOOLS
   tools = whole_tools(paged_tools(tools)) if WHOLE else paged_tools(tools) if PAGED else tools
+  tools = tools + [TILES_TOOL] if TILES else tools
   return tools + REGISTER_TOOLS if REGISTER else tools
 
 
@@ -982,11 +1007,28 @@ def view(
     path: str, page: int = 1, region: str | None = None
 ) -> list[dict[str, Any]]:
   """Returns a PDF page or an image as a picture (views.py)."""
-  r = relay("tools/view", path=path, page=page, region=region)
+  r = relay("tools/view", path=path, page=page, region=region,
+            **({"tiles": True} if TILES else {}))
   if not r.get("ok"):
     raise ValueError(r.get("error") or f"could not show {path}")
   image = {"type": "image", "data": r["image_b64"], "mimeType": r["mime"]}
   return text(r.get("text") or "") + [image]
+
+
+def view_tiles(
+    path: str, page: int = 1, region: str | None = None, grid: str | None = None,
+    offset: int = 1
+) -> list[dict[str, Any]]:
+  """Returns a PDF page or an image as overlapping close-ups (views.py)."""
+  r = relay("tools/view_tiles", path=path, page=page, region=region, grid=grid,
+            offset=offset)
+  if not r.get("ok"):
+    raise ValueError(r.get("error") or f"could not show {path}")
+  out = text(r.get("text") or "")
+  for tile in r["tiles"]:
+    out += text(tile["text"]) + [
+        {"type": "image", "data": tile["image_b64"], "mimeType": tile["mime"]}]
+  return out + (text(r["more"]) if r.get("more") else [])
 
 
 HANDLERS = {
@@ -996,6 +1038,7 @@ HANDLERS = {
     "edit_file": edit_file,
     "read_document": read_document,
     "view": view,
+    "view_tiles": view_tiles,
 }
 
 
