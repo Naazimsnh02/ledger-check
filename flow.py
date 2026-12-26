@@ -547,7 +547,12 @@ class Flow:
   def share(self, part: float) -> float | None:
     """Seconds this stage may use, keeping time for the file check."""
     left = self.session.time_left()
-    return None if left is None else max(60, min(left * part, left - RESERVE_SEC / 3))
+    if left is None:
+      return None
+    # a short task (the evaluator's smoke test allows 600 s) keeps a quarter of
+    # its time for the file check, not the full reserve, or no turn could start
+    keep = min(RESERVE_SEC / 3, left / 4)
+    return max(90, min(left * part, left - keep))
 
   def opening(self) -> str:
     """The task itself, unless the contract turn has already given it."""
