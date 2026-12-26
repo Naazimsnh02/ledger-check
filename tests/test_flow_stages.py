@@ -99,7 +99,7 @@ def run(session, script, tokens=0, contract=MEMO, **env):
 
   keys = ("PLE_DRAFT_SAVE_DIR", "PLE_DRAFT_LOAD_DIR", "PLE_FLOW", "PLE_REVIEW")
   clean = {k: v for k, v in os.environ.items() if k not in keys}
-  with mock.patch.dict(os.environ, {**clean, **env}, clear=True):
+  with mock.patch.dict(os.environ, {**clean, "PLE_FLOW": "v2", **env}, clear=True):
     f = flow.Flow(session, gate.Gate(session), turn, lambda: tokens,
                   lambda: session.exhausted)
     asyncio.run(f.run())
@@ -276,7 +276,8 @@ class Plain(unittest.TestCase):
   def test_one_turn_when_the_files_open(self):
     s = Session(TASK, files={"/app/in/spec.md": b"3.2 Copper 1.0 mg/L\n"})
     calls = run(s, good, PLE_FLOW="plain")
-    self.assertEqual(calls, [("main", flow.draft_prompt(TASK), 18000)])
+    with mock.patch.dict(os.environ, {"PLE_FLOW": "plain"}):
+      self.assertEqual(calls, [("main", flow.draft_prompt(TASK), 18000)])
     self.assertFalse(hasattr(s, "contract_prompt"))
     self.assertNotIn("/tmp/ple/clauses.csv", s.files)
     self.assertEqual(s.final_message, "summary 1")

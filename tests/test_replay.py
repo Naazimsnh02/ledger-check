@@ -130,6 +130,7 @@ class ReplayTest(unittest.TestCase):
              if not k.startswith(("PLE_", "AGY_", "CLAUDE", "ANTHROPIC_"))}
     with mock.patch.dict(os.environ, {
         **clean, "MODEL_NAME": "claude-opus-5-5", "PLE_ENGINE": "claude", "PLE_FLOW": "plain4",
+        "PLE_CLAUDE_LOGIN": "1",
         "PLE_REPLAY_FROM": str(self.trial), "PLE_REPLAY_SESSION": str(self.session),
         "PLE_REPLAY_HOME": str(self.work), "PLE_REPLAY_TURN_FILE": str(self.turn), **env,
         }, clear=True), contextlib.ExitStack() as stack:
@@ -274,6 +275,8 @@ class ReplayTest(unittest.TestCase):
       replay.Replay(self.trial, self.session, self.home / "agy-other", "x")
     with self.assertRaisesRegex(ValueError, "plain4 or plain5"):
       self.go(PLE_FLOW="plain")
+    with self.assertRaisesRegex(ValueError, "PLE_CLAUDE_LOGIN=1"):
+      self.go(PLE_CLAUDE_LOGIN="")
 
 
 if __name__ == "__main__":

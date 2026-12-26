@@ -1,5 +1,7 @@
 """The stages around the agent. Code runs the job; the agent does one step at a time.
 
+`PLE_FLOW` picks the flow; unset it is `plain4`. The numbered stages are those of `v2`.
+
 `serve.py` gives this module the task session, the file gate and one coroutine,
 `turn(prompt, thread="main", budget_sec=None)`, which sends a prompt to the
 agent and returns when it stops. Prompts with the same `thread` share one
@@ -326,7 +328,7 @@ RECORD = ("checks.csv", "search.csv", "decisions.csv", "compare.csv")
 
 
 def flow_mode() -> str:
-  mode = os.environ.get("PLE_FLOW") or "v2"
+  mode = os.environ.get("PLE_FLOW") or "plain4"
   if mode not in ("v2", "plain", "plain2", "plain3", "plain4", "plain5"):
     raise ValueError(
         f"PLE_FLOW must be v2, plain, plain2, plain3, plain4 or plain5, not {mode!r}")

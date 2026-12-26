@@ -161,6 +161,8 @@ class Unchanged(unittest.TestCase):
     for mode in ("v2", "plain", "plain2", "plain3", "plain4", "plain5"):
       with mock.patch.dict(os.environ, {"PLE_FLOW": mode}):
         self.assertEqual(flow.flow_mode(), mode)
+    with mock.patch.dict(os.environ, {"PLE_FLOW": ""}):
+      self.assertEqual(flow.flow_mode(), "plain4")  # the default
     with mock.patch.dict(os.environ, {"PLE_FLOW": "plain6"}):
       self.assertRaises(ValueError, flow.flow_mode)
 

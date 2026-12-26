@@ -1,15 +1,31 @@
-# Claude Code as the engine (developer runs)
+# Claude Code as the engine
 
-`PLE_ENGINE=claude` runs the same harness (stages, relay, task tools, file checks)
-on the Claude Code CLI instead of `agy`. Unset, nothing changes: `agy` stays the
-engine and `submission.yaml` is not touched.
+The same harness (stages, relay, task tools, file checks) runs on the Claude Code CLI when
+the declared model (`MODEL_NAME`) starts with `claude`, and on `agy` otherwise.
+`PLE_ENGINE` overrides this. `install.sh` installs both CLIs.
+
+## Two modes
+
+| | Competition (default) | Developer: `PLE_CLAUDE_LOGIN=1` |
+|---|---|---|
+| Access | `ANTHROPIC_BASE_URL` and `ANTHROPIC_API_KEY`, as the evaluator sets them | sign-in in `CLAUDE_CONFIG_HOME`, or `CLAUDE_CODE_OAUTH_TOKEN` |
+| Model | `MODEL_NAME`, also for the CLI's own side tasks; `CLAUDE_MODEL` is ignored | `CLAUDE_MODEL` |
+| Removed | every other `ANTHROPIC_*` and `CLAUDE_CODE_*`, any sign-in, other keys | every `ANTHROPIC_*`, `CLAUDE_CODE_*` but the token, other keys |
+| Added | `API_FORCE_IDLE_TIMEOUT=0`, as the kit's docs/models.md advises | nothing |
+| The CLI's files | in `HOME`, a fresh folder for each task | in `CLAUDE_CONFIG_HOME` |
+| Rate limit (429) | waited out, like a server error | ends the task: `QUOTA EXHAUSTED` |
+
+`serve.py` prints engine, model, access and flow when it starts. With a missing variable or
+CLI it exits at once with `harness: cannot start: ...`. In both modes the task tools, which
+are children of the CLI, get blank credentials, and known keys are cut from logs and kept
+streams.
 
 ## Settings
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PLE_ENGINE` | `agy` | `agy` or `claude`; any other value is refused |
-| `PLE_FLOW` | `v2` | `v2` (all stages), `plain` (one work turn, then the file check with at most 2 returns), `plain2` (`plain` with extra working rules and one finish review before the file check), `plain3` (`plain2` with the additions below), `plain4` (`plain3`'s tools and check script with a gate on the agent's record in place of the review, see below) or `plain5` (`plain4` with further rules and checks behind switches, see below); both engines |
+| `PLE_ENGINE` | by the model | `agy` or `claude`; any other value is refused |
+| `PLE_FLOW` | `plain4` | `v2` (all stages), `plain` (one work turn, then the file check with at most 2 returns), `plain2` (`plain` with extra working rules and one finish review before the file check), `plain3` (`plain2` with the additions below), `plain4` (`plain3`'s tools and check script with a gate on the agent's record in place of the review, see below) or `plain5` (`plain4` with further rules and checks behind switches, see below); both engines |
 | `PLE_REVIEW` | on | `0` leaves the finish review out of `plain2` and `plain3`. `plain4` has none unless this is `1` |
 | `PLE_MAX_GATE_TURNS` | `2` | `plain4`: most turns sent because the record leaves something unsettled. The second starts only within the budget |
 | `PLE_P5_<NAME>` | on | `plain5`: `0` turns one switch off; the names are in `plain5.py`. An unknown name stops the run. The limits given below for `plain4` hold for `plain5` too |
@@ -22,10 +38,10 @@ engine and `submission.yaml` is not touched.
 | `PLE_TASK_BUDGET_USD` | `12` | `plain3`, `plain4`: soft limit on the task's cost as the CLI reports it. Above it these no longer start: second review, repairs after the first, the reviewer and its findings turn, reread turns after the first. A task can still end above it |
 | `PLE_LOG_READ_CHARS` | `20000` | characters of each file or document read that reach the log. The evaluator's own record stops at 20,000; above that the rest goes out as `read <path>: characters a-b` log lines. The run log is bounded, so a very high value can push other lines out |
 | `CLAUDE_BIN` | `/opt/harness/bin/claude` | the CLI |
-| `CLAUDE_MODEL` | `claude-opus-5-5` | `--model` |
+| `PLE_CLAUDE_LOGIN` | unset | `1`: developer mode, see above |
+| `CLAUDE_MODEL` | `claude-opus-5-5` | developer mode only: `--model` |
 | `CLAUDE_EFFORT` | `high` | `--effort` |
-| `CLAUDE_CONFIG_HOME` | unset | signed-in config folder, given to the CLI as `CLAUDE_CONFIG_DIR` |
-| `INSTALL_CLAUDE=1` or `PLE_ENGINE=claude` | unset | at install time: `install.sh` also installs the CLI |
+| `CLAUDE_CONFIG_HOME` | unset | developer mode only: signed-in config folder, given to the CLI as `CLAUDE_CONFIG_DIR` |
 | `CLAUDE_VERSION` | `2.1.358` | at install time: the version to install |
 
 `MODEL_NAME` must still be set; token use is reported under that name.
@@ -144,16 +160,15 @@ claude -p --output-format stream-json --verbose
 Environment set by `claude_cli.environment`: updates, telemetry, memory and CLAUDE.md off;
 `ENABLE_TOOL_SEARCH=false` (all tool schemas up front);
 `CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=0` (a tool call over 2 minutes would otherwise move to
-the background); `MAX_MCP_OUTPUT_TOKENS=100000`. Inherited `ANTHROPIC_*`, `CLAUDE_CODE_*`
-(except `CLAUDE_CODE_OAUTH_TOKEN`) and other providers' API keys are removed, because an
-API key would take precedence over the subscription.
+the background); `MAX_MCP_OUTPUT_TOKENS=100000`; and what the mode adds and removes. In
+developer mode the API key goes because it would take precedence over the subscription.
 
-## Sign-in on a Linux host
+## Sign-in on a Linux host (developer mode)
 
 1. On the host, once: `CLAUDE_CONFIG_DIR=/srv/claude-config claude auth login`.
 2. Mount that folder into the serve container, **writable** (the CLI refreshes its login
    and saves its sessions there), readable by the container's user.
-3. Set `CLAUDE_CONFIG_HOME` to the mounted path.
+3. Set `PLE_CLAUDE_LOGIN=1`, and `CLAUDE_CONFIG_HOME` to the mounted path.
 
 The harness never reads, copies or prints the sign-in. Tasks may share the folder. Without
 `CLAUDE_CONFIG_HOME`, a `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) also works
@@ -161,7 +176,7 @@ according to the documentation, and takes precedence over the folder if both are
 
 ## Limits and errors
 
-- A run that fails on a usage limit, rate limit, 429 or quota logs `QUOTA EXHAUSTED`,
+- In developer mode a run that fails on a usage limit, rate limit, 429 or quota logs `QUOTA EXHAUSTED`,
   is not retried, and no later turn of that task starts. With no text from the agent yet
   the task ends in an error; otherwise it ends with what is on disk. **Leave runs with
   that log line out of any score comparison.**
@@ -184,13 +199,17 @@ Real calls (Windows laptop, CLI 2.1.358, subscription sign-in, effort `low`):
 - `--resume` with the session id: the context was kept, tokens are per run, cost adds up;
 - `--resume` with an unknown id: the error that makes the harness start the turn afresh.
 
+The CLI against a stand-in endpoint on the same machine (Windows, 2.1.358, no model, all
+other addresses blocked), competition mode: it ran without a sign-in on the supplied
+endpoint and key, asked for the declared model alone, and called a tool; the tool server's
+process had no key; no file held the key; a 403 ended the run.
+
 Unit tests only (`tests/test_engine_claude.py`, `tests/test_flow_stages.py`): quota stop
 and service errors (wording from Claude Code's error documentation, not a recorded limit),
 restart after a lost session, app servers, environment, plain flow, unchanged `agy` command.
 
-Not run at all: anything on Linux or in a container, the install block, `CLAUDE_CONFIG_HOME`
-with a real folder, task apps over HTTP, page images through `view`, effort `high`, a real
-task.
+Not run in competition mode: anything on Linux or in a container, the install block, the
+real model gateway or the kit's proxy (including the beta features the CLI asks for).
 
 ## Known risks
 

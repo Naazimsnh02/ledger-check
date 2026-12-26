@@ -14,7 +14,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Build step: the pinned agy binary (checksum verified) and a Python venv for serve.py, all under /opt/harness.
+# Build step: the pinned agy and Claude Code binaries and a Python venv for serve.py, all under
+# /opt/harness. Both CLIs are always there: serve.py picks the one for the model in submission.yaml.
 set -euo pipefail
 # agy 1.5.21: the release the dev runs used (its model list has Gemini 4 Neon,
 # Carbon and Hydrogen; 1.4.10 does not)
@@ -28,15 +29,17 @@ mv /opt/harness/bin/antigravity /opt/harness/bin/agy
 rm /tmp/agy.tar.gz
 uv venv --python 3.12 /opt/harness/venv
 uv pip install --python /opt/harness/venv/bin/python -r "$(dirname "$0")/requirements.txt"
-# Developer runs only: the Claude Code CLI for PLE_ENGINE=claude, by the official
-# native installer (it verifies the download's checksum), at a fixed version.
-if [ "${PLE_ENGINE:-}" = claude ] || [ "${INSTALL_CLAUDE:-}" = 1 ]; then
-  CLAUDE_HOME=$(mktemp -d)
-  curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors https://claude.ai/install.sh -o "$CLAUDE_HOME/install.sh"
-  HOME="$CLAUDE_HOME" bash "$CLAUDE_HOME/install.sh" "${CLAUDE_VERSION:-2.1.358}"
-  # ~/.local/bin/claude is a link into the home folder: copy the binary itself
-  cp -L "$CLAUDE_HOME/.local/bin/claude" /opt/harness/bin/claude
-  chmod 755 /opt/harness/bin/claude
-  rm -rf "$CLAUDE_HOME"
-  DISABLE_AUTOUPDATER=1 /opt/harness/bin/claude --version
-fi
+# The Claude Code CLI by the official native installer (it verifies the
+# download's checksum), at a fixed version.
+CLAUDE_HOME=$(mktemp -d)
+curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors https://claude.ai/install.sh -o "$CLAUDE_HOME/install.sh"
+for try in 1 2 3; do
+  HOME="$CLAUDE_HOME" bash "$CLAUDE_HOME/install.sh" "${CLAUDE_VERSION:-2.1.358}" && break
+  [ "$try" -lt 3 ] || exit 1
+  sleep 10
+done
+# ~/.local/bin/claude is a link into the home folder: copy the binary itself
+cp -L "$CLAUDE_HOME/.local/bin/claude" /opt/harness/bin/claude
+chmod 755 /opt/harness/bin/claude
+HOME="$CLAUDE_HOME" DISABLE_AUTOUPDATER=1 /opt/harness/bin/claude --version
+rm -rf "$CLAUDE_HOME"

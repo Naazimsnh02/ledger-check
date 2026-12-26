@@ -25,8 +25,8 @@ Runs that lose their connection before answering, hit a rate limit, or produce
 no output for `STALL_SEC` seconds are automatically resumed in the same
 conversation (up to `MAX_RUNS` total runs).
 
-With `PLE_ENGINE=claude` the same session runs on the Claude Code CLI instead
-(claude_cli.py, ENGINE_CLAUDE.md).
+When the declared model is a Claude model, the same session runs on the Claude
+Code CLI instead (claude_cli.py, ENGINE_CLAUDE.md). `PLE_ENGINE` overrides this.
 
 `flow.Flow` runs the stages set by `PLE_FLOW`: the work, then the file check, and
 in some modes a review, a gate on the agent's record or a second conversation
@@ -249,8 +249,9 @@ def prompt_input(prompt: str) -> tuple[list[str], bytes | None]:
 
 
 def engine() -> str:
-  """The CLI that runs the agent: `agy` (default) or `claude`."""
-  name = os.environ.get("PLE_ENGINE") or "agy"
+  """The CLI that runs the agent: `PLE_ENGINE`, else the one for the declared model."""
+  name = os.environ.get("PLE_ENGINE") or (
+      "claude" if claude_cli.is_claude(os.environ.get("MODEL_NAME") or "") else "agy")
   if name not in ("agy", "claude"):
     raise ValueError(f"PLE_ENGINE must be agy or claude, not {name!r}")
   return name
@@ -370,9 +371,7 @@ async def mcp_tools(
 def redact(message: str) -> str:
   """Filter before stderr or model errors reach any log."""
   message = re.sub(r"http://127\.0\.0\.1:\d+/[a-f0-9]{32}", "[relay]", message)
-  for name in ("GEMINI_API_KEY", "MODEL_API_KEY", "OPENAI_API_KEY",
-               "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
-               "CLAUDE_CODE_OAUTH_TOKEN", "TASK_RELAY_URL"):
+  for name in (*claude_cli.SECRETS, "TASK_RELAY_URL"):
     value = os.environ.get(name)
     if value:
       message = message.replace(value, "[redacted]")
@@ -413,8 +412,12 @@ class Stream:
       while self.tail and (self.size + len(line) + 1 > TAIL_BYTES
                            or len(self.tail) >= 4096):
         self.size -= len(self.tail.popleft())
-      self.tail.append(line + b"\n")
-      self.size += len(line) + 1
+      kept = line
+      for name in claude_cli.SECRETS:
+        if os.environ.get(name):
+          kept = kept.replace(os.environ[name].encode(), b"[redacted]")
+      self.tail.append(kept + b"\n")
+      self.size += len(kept) + 1
     try:
       event = json.loads(line)
     except (ValueError, RecursionError):
@@ -606,13 +609,20 @@ class ClaudeStream(Stream):
       # stopped before the closing totals: at least what the messages reported
       out["usage"] = {k: sum(u.get(k, 0) for u in self.seen.values()) for k in (
           "input_tokens", "output_tokens", "cache_read_tokens")}
-    out["transient"] = bool(CLAUDE_TRANSIENT.search(str(out["error"] or "")))
+    error = str(out["error"] or "")
+    # a rate limit of the evaluator's endpoint passes, a subscription's does not
+    out["transient"] = bool(CLAUDE_TRANSIENT.search(error) or (
+        not claude_cli.login() and (out.get("limited") or CLAUDE_QUOTA.search(error))))
     return out
 
 
 def out_of_quota(run: dict[str, Any], name: str = "agy") -> bool:
-  """True for a run that failed because the account's limit is used up."""
-  if run["status"] not in ("ERROR", "ABNORMAL"):
+  """True for a run that failed because the account's limit is used up.
+
+  Claude Code on the evaluator's endpoint has no such limit: a 429 is waited out.
+  """
+  if run["status"] not in ("ERROR", "ABNORMAL") or (
+      name == "claude" and not claude_cli.login()):
     return False
   error = str(run.get("error") or "") + "\n" + str(run.get("stderr") or "")
   return bool(run.get("limited") or QUOTA.search(error)
@@ -1089,6 +1099,8 @@ async def solve(session: taskbridge.Session) -> str:
     RuntimeError: On unexpected exit without a result or permanent CLI errors.
   """
   name = engine()
+  if name == "claude":
+    claude_cli.check(os.environ)
   count = 0
   exhausted = ""
   tools = collections.Counter()
@@ -1305,5 +1317,22 @@ async def solve(session: taskbridge.Session) -> str:
   return session.final_message or NO_ANSWER
 
 
+def startup() -> str:
+  """Describes the configuration; raises ValueError when no task could run with it."""
+  name, mode = engine(), flow.flow_mode()
+  flow.p5()
+  if name == "agy":
+    return f"engine agy, model {os.environ.get('MODEL_NAME')}, flow {mode}"
+  claude_cli.check(os.environ)
+  if not os.access(claude_cli.binary(), os.X_OK):
+    raise ValueError(f"{claude_cli.binary()} is missing or cannot be run")
+  access = "a developer sign-in" if claude_cli.login() else "the evaluator's endpoint"
+  return f"engine claude, model {claude_cli.model()} through {access}, flow {mode}"
+
+
 if __name__ == "__main__":
+  try:
+    print(f"harness: {startup()}", file=sys.stderr, flush=True)
+  except ValueError as problem:
+    sys.exit(f"harness: cannot start: {problem}")
   taskbridge.run(solve)

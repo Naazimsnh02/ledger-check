@@ -243,6 +243,9 @@ class Replay:
     """Puts the replay's parts into `serve`; returns the handler for one task."""
     if serve.engine() != "claude" or serve.flow.flow_mode() not in ("plain3", "plain4", "plain5"):
       raise ValueError("a replay needs PLE_ENGINE=claude and PLE_FLOW=plain3, plain4 or plain5")
+    if not serve.claude_cli.login():
+      raise ValueError("a replay needs PLE_CLAUDE_LOGIN=1: the saved session is in a"
+                       " signed-in config folder")
     replay, solve, launch = self, serve.solve, serve.launch
 
     @contextlib.asynccontextmanager
