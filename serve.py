@@ -907,7 +907,7 @@ async def configure(
     bridge = f"task{n}"
   mode = flow.flow_mode()
   registers = "register" in flow.p5()
-  tiles = (os.environ.get("PLE_TILES") or ("1" if mode == "plain5" else "0")) == "1"
+  tiles = (os.environ.get("PLE_TILES") or ("1" if mode in ("plain5", "lean") else "0")) == "1"
   task_tools = (TASK_TOOLS + (CLAUSE_TOOLS if mode in ("plain4", "plain5") else ())
                 + (REGISTER_TOOLS if registers else ())
                 + (("view_tiles",) if tiles else ()))
