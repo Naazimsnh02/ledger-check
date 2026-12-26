@@ -25,7 +25,7 @@ The writeup names each version by what it adds. The code, the run folders and
 | Baseline | `plain` | One work turn, then the file check |
 | + Requirements file | `plain2` | A requirements and decisions file, reread after a compaction; shortened reads marked; unread sources listed |
 | + Model-written checks | `plain3` | A check script written by the model and rerun by the harness (abandoned) |
-| + Harness-run checks | `plain4` (default) | Zero-overlap check, office-app survey and delivery checks run by the harness |
+| + Verification rules and delivery checks (submitted) | `plain4` (default) | General rules (design to zero overlap, open every app comment), a check script the agent writes and the harness reruns, an office-app survey and file delivery checks |
 | + Sealed audit | `lean` | A requirements list sealed before the work, an audit against it and one repair turn |
 
 Settings for development runs only (unset in evaluation): `PLE_DRAFT_SAVE_DIR`
