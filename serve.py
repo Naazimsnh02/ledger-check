@@ -937,7 +937,7 @@ async def configure(
   bridge_env: dict[str, str] = {
       "TASK_RELAY_URL": relay.url,
       "TASK_WORKDIR": session.workdir,
-      **({"TASK_PAGED": "1"} if mode in ("plain3", "plain4", "plain5") else {}),
+      **({"TASK_PAGED": "1"} if flow.paged_mode() else {}),
       **({"TASK_WHOLE": "1"} if mode in ("plain4", "plain5") else {}),
       **({"TASK_REGISTER": "1"} if registers else {}),
       **(
@@ -1108,7 +1108,7 @@ async def solve(session: taskbridge.Session) -> str:
   checks = gate.Gate(session)
   compactions = turns = 0  # compactions of the main conversation (plain3)
   spent, costs = 0.0, {}  # dollars, in all and by conversation (plain3)
-  paged = flow.flow_mode() in ("plain3", "plain4", "plain5")
+  paged = flow.paged_mode()
   whole = flow.flow_mode() in ("plain4", "plain5")
   reads = sources.Reads(session, checks, flow.WORK_DIR) if paged else None
   office = apps.Apps(session) if paged else None
@@ -1308,8 +1308,9 @@ async def solve(session: taskbridge.Session) -> str:
           prompt = RESUME
         return said
 
-      def read_only(on: bool) -> None:
+      def read_only(on: bool | str) -> None:
         relay.write_only_in = flow.REVIEWER_DIR if on else ""
+        relay.read_shell = on == "strict"
 
       await flow.Flow(session, checks, turn, lambda: used, lambda: exhausted,
                       reads, lambda: compactions, office, read_only, lambda: spent).run()
@@ -1321,6 +1322,7 @@ def startup() -> str:
   """Describes the configuration; raises ValueError when no task could run with it."""
   name, mode = engine(), flow.flow_mode()
   flow.p5()
+  flow.lean.switches()
   if name == "agy":
     return f"engine agy, model {os.environ.get('MODEL_NAME')}, flow {mode}"
   claude_cli.check(os.environ)

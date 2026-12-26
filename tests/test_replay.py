@@ -217,6 +217,61 @@ class ReplayTest(unittest.TestCase):
     self.assertEqual((answer, session.files[MEMO]), ("Saved summary.", b"# Memo\nok\n"))
     self.assertIn("files unchanged; the harness undid it", "\n".join(session.logs))
 
+  def audit(self, listed, found, repair=None, **env):
+    """An audit replay whose checker and agent answer with the given texts."""
+    runs = [([engine.init(sid="chk"), engine.result(json.dumps(listed))], 0)]
+    if found is not None:
+      runs.append(([engine.init(sid="chk"), {**engine.result(json.dumps(found)),
+                                             "total_cost_usd": .5}], 0))
+    return self.go(*runs, *([repair] if repair else []), PLE_REPLAY_MODE="audit",
+                   PLE_REPLAY_TURN_FILE="", **env)
+
+  LIST = {"must_appear": [{"file": MEMO, "text": "Net load", "quote": "the net load"}],
+          "deciding_points": [{"point": "Which?", "source": "brief", "quote": "the slab"}]}
+  DEFECT = {"requirement": "Q1", "file": MEMO, "location": "line 1", "found": "x",
+            "source": "brief", "quote": "the slab", "fix": "say it"}
+
+  def test_audit_writes_the_list_before_anything_is_restored(self):
+    for mode in ("plain4", "lean"):
+      def edit(session):  # while the checker writes its list
+        self.assertFalse([p for p in (MEMO, RECORD, CHECKS) if p in session.files])
+      answer, calls, session = self.audit(
+          self.LIST, {"defects": [self.DEFECT]}, self.done(), edit=edit, PLE_FLOW=mode)
+      self.assertEqual((answer, len(calls)), ("New summary.", 3))
+      self.assertNotIn("--resume", calls[0].argv)
+      self.assertEqual(calls[1].argv[calls[1].argv.index("--resume") + 1], "chk")
+      self.assertNotIn("--fork-session", calls[1].argv)
+      self.assertEqual(calls[2].argv[-3:], ["--resume", SID, "--fork-session"])
+      self.assertIn("D1. " + MEMO, calls[2].stdin)
+      self.assertIn('M1. "Net load"', calls[2].stdin)
+      logs = "\n".join(session.logs)
+      steps = ["list sealed", "recorded tool calls again", "put back", "program checks",
+               "audit: 1 defect(s)", "repair turn on", "repair kept",
+               replay.DONE + ": audit done, repair kept, files unchanged"]
+      self.assertEqual(steps, sorted(steps, key=logs.index))
+      self.assertIn("(main), run", logs)
+      self.assertIn(", $1.50; task so far $2.00", logs)  # the checker's $0.50, without the saved $9
+
+  def test_audit_without_a_repair_keeps_the_saved_answer(self):
+    for found, env in ({"defects": [self.DEFECT]}, {"PLE_LEAN_REPAIR": "0"}), (
+        {"defects": []}, {}):
+      listed = {**self.LIST, "must_appear": []}
+      answer, calls, session = self.audit(listed, found, **env)
+      self.assertEqual((answer, len(calls)), ("Saved summary.", 2))
+      self.assertIn(replay.DONE, "\n".join(session.logs))
+
+  def test_audit_that_does_not_complete_is_no_score(self):
+    answer, calls, session = self.audit([], None)
+    self.assertIn("no usable list", str(answer))
+    self.assertEqual((len(calls), session.final_message, MEMO in session.files), (1, "", False))
+    listed = {**self.LIST, "must_appear": []}
+    answer, calls, session = self.audit(listed, "nothing")
+    self.assertIn("the audit did not complete", str(answer))
+    self.assertEqual((len(calls), session.final_message), (2, ""))
+    answer, _, session = self.audit(self.LIST, {"defects": []}, (engine.LIMITED, 1))
+    self.assertIn("the repair turn did not complete", str(answer))
+    self.assertNotIn(replay.DONE, "\n".join(session.logs))
+
   def test_the_wrong_task_and_a_second_task_are_refused(self):
     answer, calls, _ = self.go(task="Another task.")
     self.assertIn("not the task of the saved run", str(answer))
@@ -273,8 +328,13 @@ class ReplayTest(unittest.TestCase):
       replay.Replay(self.trial, self.session, self.work, " \n")
     with self.assertRaisesRegex(ValueError, "the session ran in"):
       replay.Replay(self.trial, self.session, self.home / "agy-other", "x")
-    with self.assertRaisesRegex(ValueError, "plain4 or plain5"):
-      self.go(PLE_FLOW="plain")
+    for mode in ("plain", "lean"):  # lean only in audit mode
+      with self.assertRaisesRegex(ValueError, "plain4 or plain5"):
+        self.go(PLE_FLOW=mode)
+    with self.assertRaisesRegex(ValueError, "turn or audit"):
+      self.go(PLE_REPLAY_MODE="check")
+    with self.assertRaisesRegex(ValueError, "PLE_LEAN_AUDIT=0"):
+      self.go(PLE_REPLAY_MODE="audit", PLE_LEAN_AUDIT="0")
     with self.assertRaisesRegex(ValueError, "PLE_CLAUDE_LOGIN=1"):
       self.go(PLE_CLAUDE_LOGIN="")
 

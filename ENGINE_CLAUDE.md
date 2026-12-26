@@ -25,9 +25,10 @@ streams.
 | Variable | Default | Meaning |
 |---|---|---|
 | `PLE_ENGINE` | by the model | `agy` or `claude`; any other value is refused |
-| `PLE_FLOW` | `plain4` | `v2` (all stages), `plain` (one work turn, then the file check with at most 2 returns), `plain2` (`plain` with extra working rules and one finish review before the file check), `plain3` (`plain2` with the additions below), `plain4` (`plain3`'s tools and check script with a gate on the agent's record in place of the review, see below) or `plain5` (`plain4` with further rules and checks behind switches, see below); both engines |
+| `PLE_FLOW` | `plain4` | `v2` (all stages), `plain` (one work turn, then the file check with at most 2 returns), `plain2` (`plain` with extra working rules and one finish review before the file check), `plain3` (`plain2` with the additions below), `plain4` (`plain3`'s tools and check script with a gate on the agent's record in place of the review, see below) or `plain5` (`plain4` with further rules and checks behind switches, see below) or `lean` (`plain` with a few rules and a separate checker, see below); both engines |
 | `PLE_REVIEW` | on | `0` leaves the finish review out of `plain2` and `plain3`. `plain4` has none unless this is `1` |
 | `PLE_MAX_GATE_TURNS` | `2` | `plain4`: most turns sent because the record leaves something unsettled. The second starts only within the budget |
+| `PLE_LEAN_AUDIT`, `PLE_LEAN_REPAIR` | on | `lean`: `0` turns off the checker with all that follows from it, or only the repair turn. Another `PLE_LEAN_` name stops the run |
 | `PLE_P5_<NAME>` | on | `plain5`: `0` turns one switch off; the names are in `plain5.py`. An unknown name stops the run. The limits given below for `plain4` hold for `plain5` too |
 | `PLE_REVIEWER` | off | `plain3`: `1` adds a reviewer in a new conversation after the repairs |
 | `PLE_REVIEW2` | off | `plain3`: `1` adds a second finish review when checks still fail after the first |
@@ -115,6 +116,25 @@ As `plain3`, with these differences:
 - Possible exemptions in the check script are quoted only in a turn that has another reason.
 - A floating-point epsilon of at most 1e-6 in the check script is not quoted as an exemption.
 - Most turns with the defaults: 1 work, 2 reread, 2 gate, 1 repair, 2 file returns.
+
+## `PLE_FLOW=lean`
+
+`plain`'s work turn with the rules in `lean.py`, the survey of tools and apps, the paged
+reader of `plain3` and the check for files left in a temporary folder. No record, no check
+script, no review by the agent itself. Around the work turn:
+
+1. Before it, the thread `checker` writes down what the brief asks for: files, places where
+   something must appear, deciding points with their source, and what is out of scope. The
+   harness validates the JSON, keeps it in memory, in the log and in `PLE_DRAFT_SAVE_DIR`
+   (`lean_list.json`), and removes the file. Without a usable list the run goes on as `plain`.
+2. After it, a program looks for the listed files and labels (`lean.look`).
+3. `checker` compares the files with its list and reports at most five defects, each with a
+   quotation. While it works its tools only read (`readonly.py` for the shell).
+4. The agent gets one turn on the defects and misses. The files are put back when one is
+   lost or broken, or when more labels are missing than before.
+
+Then come the file rounds of `plain`. Every step writes a `lean:` line to the log. Details:
+`research/notes/41_lean_build.md`.
 
 ## `PLE_FLOW=plain5`
 

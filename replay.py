@@ -13,6 +13,13 @@ that, when the evaluator starts the task as usual,
   4. resumes a copy of the saved conversation (`--fork-session`) with the text of
      `PLE_REPLAY_TURN_FILE`, and ends with the usual file check, repairs and export.
 
+With `PLE_REPLAY_MODE=audit` it runs the steps of the lean flow around the saved files
+instead of a given turn: the checker writes its list first, in a conversation of its own
+and before steps 1 and 2, so that no saved file exists yet; then steps 1 and 2; then the
+program checks, the audit and the repair turn, which resumes the copy of the saved
+conversation. `PLE_FLOW` should be that of the saved run, so that the tools are the same,
+or lean. A run without a list or an audit report ends as an error, not as a score.
+
 `serve.py` and `flow.py` are unchanged: `install` replaces four names in them at start.
 
   python replay.py locate LABEL TASK [--shell]   the saved run, its session and the cost
@@ -25,7 +32,9 @@ Not related to `PLE_REPLAY_DIR`, which only the tests use.
   PLE_REPLAY_FROM       trial folder of the saved run (.../jobs/dev/<task>__xxxx)
   PLE_REPLAY_SESSION    its session file (.jsonl)
   PLE_REPLAY_HOME       the home folder it had; the CLI finds a session by its cwd
-  PLE_REPLAY_TURN_FILE  text of the new turn
+  PLE_REPLAY_TURN_FILE  text of the new turn; not used in audit mode
+  PLE_REPLAY_MODE       turn (default) or audit
+  PLE_LEAN_REPAIR=0     audit mode: log the defects, send no repair turn
   PLE_REPLAY_RERUN_SEC  limit for step 1 (default 3600)
   PLE_REPLAY_LOOSE=1    go on when the restored files fail more checks than before
 """
@@ -211,9 +220,10 @@ class Replay:
   """The saved run, the turn to add, and what is known once the model has run."""
 
   def __init__(self, trial: pathlib.Path, session: pathlib.Path, home: pathlib.Path,
-               text: str):
-    if not text.strip():
+               text: str, audit: bool = False):
+    if not audit and not text.strip():
       raise ValueError("the text of the new turn is empty")
+    self.audit = audit
     self.trial, self.home, self.text = trial, home, text.strip()
     self.saved = read_session(session)
     if self.saved.cwd != str(home / "workspace"):
@@ -231,18 +241,27 @@ class Replay:
     self.record = number(record[-1]) if record else None
     self.started = self.forked = False
     self.base: float | None = None  # dollars of the saved run in the CLI's total
-    self.runs: list[tuple[str, str]] = []  # status and error of each run
+    self.thread = "main"  # the conversation of the turn that runs now
+    self.ended: dict[str, tuple[str, str]] = {}  # status and error of each one's last run
 
   @classmethod
   def from_env(cls) -> Replay:
     get = lambda name: pathlib.Path(os.environ[name])
+    mode = os.environ.get("PLE_REPLAY_MODE") or "turn"
+    if mode not in ("turn", "audit"):
+      raise ValueError(f"PLE_REPLAY_MODE must be turn or audit, not {mode!r}")
+    text = "" if mode == "audit" else get("PLE_REPLAY_TURN_FILE").read_text(encoding="utf-8")
     return cls(get("PLE_REPLAY_FROM"), get("PLE_REPLAY_SESSION"), get("PLE_REPLAY_HOME"),
-               get("PLE_REPLAY_TURN_FILE").read_text(encoding="utf-8"))
+               text, mode == "audit")
 
   def install(self, serve: Any) -> Any:
     """Puts the replay's parts into `serve`; returns the handler for one task."""
-    if serve.engine() != "claude" or serve.flow.flow_mode() not in ("plain3", "plain4", "plain5"):
-      raise ValueError("a replay needs PLE_ENGINE=claude and PLE_FLOW=plain3, plain4 or plain5")
+    modes = ("plain3", "plain4", "plain5") + (("lean",) if self.audit else ())
+    if serve.engine() != "claude" or serve.flow.flow_mode() not in modes:
+      raise ValueError("a replay needs PLE_ENGINE=claude and PLE_FLOW=plain3, plain4 or plain5"
+                       " (or lean, with PLE_REPLAY_MODE=audit)")
+    if self.audit and "AUDIT" not in serve.flow.lean.switches():
+      raise ValueError("PLE_REPLAY_MODE=audit does nothing with PLE_LEAN_AUDIT=0")
     if not serve.claude_cli.login():
       raise ValueError("a replay needs PLE_CLAUDE_LOGIN=1: the saved session is in a"
                        " signed-in config folder")
@@ -257,7 +276,7 @@ class Replay:
         shutil.rmtree(replay.home, ignore_errors=True)
 
     def forked(home, prompt, conversation):
-      if conversation:
+      if conversation or replay.thread != "main":  # the checker has its own
         return launch(home, prompt, conversation)
       if replay.forked:
         # serve.py would start the whole task over in a new conversation
@@ -269,9 +288,9 @@ class Replay:
     class Stream(serve.ClaudeStream):
       def finish(self, done, stopped=False):
         out = super().finish(done, stopped)
-        replay.runs.append((str(out["status"]), str(out["error"] or "")))
+        replay.ended[out["thread"]] = str(out["status"]), str(out["error"] or "")
         cost = out.get("total_cost_usd")
-        if cost is not None:
+        if cost is not None and out["thread"] == "main":
           if replay.base is None:
             # not known: whether the copy goes on counting from the saved total
             replay.base = replay.saved.cost if cost >= replay.saved.cost else 0.0
@@ -334,6 +353,12 @@ def flow_class(flow: Any, replay: Replay) -> type:
 
   class ReplayFlow(flow.Flow):
 
+    def __init__(self, session, gate, turn, *rest, **named):
+      async def noted(prompt, thread="main", budget_sec=None):
+        replay.thread = thread  # serve.launch is not told which conversation it starts
+        return await turn(prompt, thread=thread, budget_sec=budget_sec)
+      super().__init__(session, gate, noted, *rest, **named)
+
     async def run(self) -> None:
       session, log = self.session, self.session.log
       if not replay.saved.prompt.startswith(session.instruction):
@@ -343,17 +368,29 @@ def flow_class(flow: Any, replay: Replay) -> type:
       await session.exec(f"mkdir -p {flow.WORK_DIR} && touch {flow.MARKER}")
       await self.guarded("sources", self.prepare())
       await self.look_around()  # the agent has seen its text; the file is needed
+      if replay.audit:
+        # now, while the container holds nothing of the saved run
+        await self.seal_list()
+        if not self.sealed:
+          raise RuntimeError("replay: the checker left no usable list; nothing was restored")
       await self.rerun()
       await self.put_files()
       # A failure must not look like a result: without a final message the evaluator
       # reports an error.
       try:
         session.final_message = replay.message
-        await self.compare()
-        await self.new_turn()
+        if replay.audit:
+          await self.audit_saved()
+        else:
+          await self.compare()
+          await self.new_turn()
       except BaseException:
         session.final_message = ""
         raise
+      if replay.audit:
+        await self.work_rounds()
+        await self.save_draft()
+        return
       await self.guarded("compaction", self.after_compaction())
       await self.guarded("checks", self.repair_rounds())
       await self.work_rounds()
@@ -420,6 +457,26 @@ def flow_class(flow: Any, replay: Replay) -> type:
       await self.session.log(f"replay: {len(replay.names)} delivered file(s) put back,"
                              f" {apart} differed from what the calls had made")
 
+    async def audit_saved(self) -> None:
+      """The program checks, the audit and the repair of the lean flow."""
+      stamp = await self.stamp()
+      problems = await self.file_problems()
+      if problems:
+        raise RuntimeError(f"replay: the restored files have problems: {problems}"[:400])
+      await self.check_and_repair()
+      audit, repair = (self.steps.get(k) or "not reached" for k in ("audit", "repair"))
+      if audit != "done":
+        raise RuntimeError(f"replay: the audit did not complete ({audit})")
+      status, error = replay.ended.get("main", ("", ""))
+      if self.exhausted() or replay.forked and status != "SUCCESS":
+        raise RuntimeError(f"replay: the repair turn did not complete ({status}:"
+                           f" {self.exhausted() or error})"[:400])
+      if not (self.session.final_message or "").strip():
+        self.session.final_message = replay.message
+      await self.session.log(
+          f"{DONE}: audit {audit}, repair {repair}, files"
+          f" {'changed' if await self.stamp() != stamp else 'unchanged'}")
+
     async def compare(self) -> None:
       """Stops before the model runs when the restored state is not the saved one."""
       log = self.session.log
@@ -444,7 +501,7 @@ def flow_class(flow: Any, replay: Replay) -> type:
       log, stamp = self.session.log, await self.stamp()
       await self.revise("replay", self.turn(
           replay.text + CLOSING, budget_sec=self.share(flow.CLOSE_SHARE)))
-      status, error = replay.runs[-1] if replay.runs else ("NOT STARTED", "")
+      status, error = replay.ended.get("main", ("NOT STARTED", ""))
       if self.exhausted() or status != "SUCCESS":
         raise RuntimeError(f"replay: the new turn did not complete ({status}:"
                            f" {self.exhausted() or error})"[:400])
@@ -495,7 +552,9 @@ def check() -> None:
   print(f"would put back {len(replay.names)} file(s), {len(replay.tar):,} bytes as tar:")
   print("".join(f"  {name}\n" for name in replay.names[:20]), end="")
   print(f"saved checks (run, failed): {replay.checks}; record.csv: {replay.record} bytes")
-  print(f"new turn: {len(replay.text + CLOSING):,} characters")
+  print("audit mode: first the checker's list, in a new conversation; then the calls, the"
+        " files, the program checks, the audit and the repair turn" if replay.audit else
+        f"new turn: {len(replay.text + CLOSING):,} characters")
   command = serve.claude_cli.command(
       "<home>/mcp.json", "<system.md>", ["task"], replay.saved.path.stem)
   print(f"would run in {replay.home / 'workspace'}, with the new turn on standard input:")
@@ -508,7 +567,7 @@ def report(label: str, new: str, task: str, home: pathlib.Path | None = None) ->
   old_trial, new_trial = trial_of(runs, label, task), trial_of(runs, new, task)
   ledger = (new_trial / "agent" / "ledger-check.txt").read_text(encoding="utf-8", errors="replace")
   for line in ledger.splitlines():
-    if re.match(r"harness: (?:replay:|cost:|compaction:|checks: (?:after replay|at the end))"
+    if re.match(r"harness: (?:replay:|lean: (?!lean_)|cost:|compaction:|checks: (?:after replay|at the end))"
                 r"|harness: .*(?:QUOTA|usage limit)|harness error", line):
       print("  " + line[:300])
   old, now = score_of(old_trial), score_of(new_trial)

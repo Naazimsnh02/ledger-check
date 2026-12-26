@@ -47,6 +47,13 @@ a document's plain text leaves out (dropped.py). `PLE_REVIEW=1` puts the review 
 `PLE_P5_<NAME>` that is on unless it is 0 (plain5.py). What the settled doubts quote is
 looked up in the files that were opened (quotes.py). Checks of an earlier script that newly
 fail after a change go back once. Two tools help with registers (regtools.py).
+`PLE_FLOW=lean` is the work turn of `plain` with a few rules (lean.py), the survey of
+tools and apps and the paged reads of plain3. Before it a second conversation, the
+checker, writes down what the brief asks for; the harness keeps that list and removes the
+file. After it a program looks for the listed labels in the saved files, the checker
+compares the files with its list, and the agent gets at most one turn on what was found,
+undone when it loses a file or a label. `PLE_LEAN_AUDIT=0` leaves all of that out,
+`PLE_LEAN_REPAIR=0` only the last turn.
 In plain3 `PLE_REVIEW2=1` adds a second review when checks still fail after the first.
 `PLE_REVIEWER=1` adds a reviewer in a new conversation, whose findings go to the agent.
 
@@ -76,6 +83,7 @@ import checks
 import clauses
 import doubts
 import installed
+import lean
 import lint
 import plain5
 import quotes
@@ -291,6 +299,13 @@ PLAIN_SHARE = 0.9
 PLAIN2_SHARE = 0.8
 # In plain4 the gate follows, which is shorter than a review.
 PLAIN4_SHARE = 0.85
+# In lean an audit and one repair follow. Before the work the checker's list may take
+# this share of the time, within these limits; it is left out of a shorter task.
+LEAN_SHARE = 0.8
+LIST_SHARE, LIST_MIN_SEC, LIST_MAX_SEC = 0.1, 300, 1800
+MIN_LIST_LEFT = 3000
+AUDIT_SHARE, AUDIT_MAX_SEC = 0.35, 2400
+LOOK_SEC = 240
 # A review needs one turn's time and must leave another for a file return.
 MIN_REVIEW_SEC = 2 * MIN_TURN_SEC
 # plain3: the agent's record, the task's text, and at most this many turns that
@@ -308,6 +323,7 @@ MAX_REPAIRS4, MAX_GATE_TURNS = 1, 2
 TASK_BUDGET_USD = 12.0
 # plain3 with PLE_REVIEWER=1: where the reviewer may write, its report as sent to the
 # agent, and where the agent's working files are while the reviewer reads.
+SHELL_OUT_DIR = "/tmp/plekit-out/shell"  # as in task_mcp.py: long outputs of the shell tool
 REVIEWER_DIR, FINDINGS_FILE = "/tmp/ple-review", WORK_DIR + "/findings.md"
 ASIDE_DIR = "/tmp/.ple-aside"
 MAX_REPORT = 20_000
@@ -329,10 +345,15 @@ RECORD = ("checks.csv", "search.csv", "decisions.csv", "compare.csv")
 
 def flow_mode() -> str:
   mode = os.environ.get("PLE_FLOW") or "plain4"
-  if mode not in ("v2", "plain", "plain2", "plain3", "plain4", "plain5"):
-    raise ValueError(
-        f"PLE_FLOW must be v2, plain, plain2, plain3, plain4 or plain5, not {mode!r}")
+  if mode not in ("v2", "plain", "plain2", "plain3", "plain4", "plain5", "lean"):
+    raise ValueError("PLE_FLOW must be v2, plain, plain2, plain3, plain4, plain5 or lean,"
+                     f" not {mode!r}")
   return mode
+
+
+def paged_mode() -> bool:
+  """Whether reads are paged and noted, the apps surveyed and the cost counted."""
+  return flow_mode() in ("plain3", "plain4", "plain5", "lean")
 
 
 def p5() -> frozenset[str]:
@@ -380,6 +401,8 @@ def draft_prompt(instruction: str, workdir: str = "", found: str = "") -> str:
   if mode in ("plain4", "plain5"):
     rules += "\n\n" + plain5.rules(stages.PLAIN4_RULES, p5()).format(
         record=RECORD_FILE, brief=BRIEF_FILE, contract=contract(workdir))
+  if mode == "lean":
+    rules += "\n" + lean.RULES
   return f"{instruction}\n\n---\nThroughout:\n{rules}" + (f"\n\n{found}" if found else "")
 
 
@@ -409,7 +432,7 @@ class Flow:
       reads: Any = None,
       compactions: Callable[[], int] = lambda: 0,
       office: Any = None,
-      read_only: Callable[[bool], None] = lambda on: None,
+      read_only: Callable[[bool | str], None] = lambda on: None,
       spent: Callable[[], float] = lambda: 0.0,
   ):
     self.session, self.gate, self.turn = session, gate, turn
@@ -425,10 +448,24 @@ class Flow:
     # plain3: what the agent was shown, and how often the engine compacted its
     # conversation so far.
     self.recorded = mode in ("plain3", "plain4", "plain5")
-    self.reads = (reads or sources.Reads(session, gate, WORK_DIR)) if self.recorded else None
+    self.lean = mode == "lean"
+    self.paged = paged_mode()
+    self.reads = (reads or sources.Reads(session, gate, WORK_DIR)) if self.paged else None
+    # lean: the checker's list, out of the agent's reach, what the apps hold, and how far
+    # the audit got (for replay.py).
+    self.sealed: dict[str, list[dict[str, str]]] | None = None
+    self.held = ""
+    self.steps: dict[str, str] = {}
     self.compactions = compactions
     self.compactions_met = self.compact_turns = 0
     self.max_returns, self.max_compact = MAX_FILE_RETURNS, MAX_COMPACT_TURNS
+    if self.paged:
+      self.max_returns = limit("PLE_MAX_FILE_RETURNS", MAX_FILE_RETURNS)
+      self.office = office or apps.Apps(session)
+      # Has the relay refuse writes by the reviewer's tools; "strict" also refuses shell
+      # commands that do more than read.
+      self.read_only = read_only
+      self.budget, self.spent = task_budget(), spent
     if self.recorded:
       self.reads.searches = "reading" in self.p5
       self.shelf: quotes.Shelf | None = None  # plain5: the source files as text
@@ -439,11 +476,7 @@ class Flow:
       self.max_repairs = limit("PLE_MAX_REPAIRS", MAX_REPAIRS4 if self.gated else MAX_REPAIRS)
       self.max_gates, self.gates = limit("PLE_MAX_GATE_TURNS", MAX_GATE_TURNS), 0
       self.gate_asked = False  # what is asked only once in a task was asked
-      self.max_returns = limit("PLE_MAX_FILE_RETURNS", MAX_FILE_RETURNS)
       self.max_compact = limit("PLE_MAX_COMPACT_TURNS", MAX_COMPACT_TURNS)
-      self.office = office or apps.Apps(session)
-      # Has the relay refuse writes by the reviewer's tools.
-      self.read_only = read_only
       self.checked = checks.Run(why="it was never run")  # on the files as they are now
       self.repairs = 0
       self.scanned = self.script_turn = False
@@ -452,7 +485,6 @@ class Flow:
       self.gone: list[str] = []
       self.held = 0
       self.max_unread = limit("PLE_MAX_UNREAD", sources.MAX_LISTED)
-      self.budget, self.spent = task_budget(), spent
       self.undone = ""  # what was put back after the last turn, for the next prompt
     self.deliverables = deliverable_paths(
         session.instruction, session.workdir or ""
@@ -493,9 +525,17 @@ class Flow:
       if self.recorded:
         await self.guarded("sources", self.prepare())
         found = await self.look_around()
+      if self.lean:
+        await self.guarded("sources", self.start_reads())
+        found = await self.look_around()
+        if "AUDIT" in lean.switches():
+          await self.guarded("lean", self.seal_list())
       await self.turn(draft_prompt(session.instruction, session.workdir or "", found),
                       budget_sec=self.share(PLAIN2_SHARE if self.reviewed else
-                                            PLAIN4_SHARE if self.gated else PLAIN_SHARE))
+                                            PLAIN4_SHARE if self.gated else
+                                            LEAN_SHARE if self.sealed else PLAIN_SHARE))
+      if self.sealed:
+        await self.guarded("lean", self.check_and_repair())
       if self.recorded:
         await self.guarded("record", self.record("after the work"))
         await self.guarded("checks", self.first_check())
@@ -709,6 +749,9 @@ class Flow:
     await self.session.write_file(BRIEF_FILE, self.session.instruction.encode())
     # a script from an earlier attempt says nothing about this one
     await self.quiet(f"rm -f {CHECK_FILE} {OLD_CHECK_FILE} {CHECK_OUT} {FINDINGS_FILE}")
+    await self.start_reads()
+
+  async def start_reads(self) -> None:
     await self.reads.start([*self.deliverables, *([self.folder] if self.folder else [])])
     self.reads.deliverables = list(self.deliverables)
 
@@ -725,6 +768,7 @@ class Flow:
     if self.session.mcp_servers:
       held = await self.guarded("apps", self.office.survey())
       if held:
+        self.held = held
         path = f"{WORK_DIR}/apps.txt"
         await self.guarded("apps", self.session.write_file(
             path, self.office.text(room=None).encode()))
@@ -948,6 +992,210 @@ class Flow:
         await log("gate: the files were put back, and the record with them")
       await self.guarded("compaction", self.after_compaction())
       await self.record("after the gate")
+
+  # The sealed list, the audit and the repair (lean). Nothing here needs the mode itself,
+  # so replay.py can run these steps on a saved run of another one.
+
+  def optional(self, need_sec: float) -> str:
+    """Why an optional turn may not start for want of quota, time or tokens, or ""."""
+    return "the quota is used up" if self.exhausted() else self.may_start(need_sec)
+
+  async def ask_reader(self, prompt: str, own: str, budget: float | None
+                       ) -> tuple[bytes | None, str]:
+    """One turn of the checker, whose tools only read; removes the file it wrote.
+
+    Args:
+      prompt: What it is asked.
+      own: The file it saves its answer in, inside `REVIEWER_DIR`.
+      budget: Seconds the turn may take.
+
+    Returns:
+      The file's bytes, if any, and the closing message.
+    """
+    await self.quiet(f"rm -rf {REVIEWER_DIR} && mkdir -p {REVIEWER_DIR}")
+    said, data = None, None
+    self.reads.paused = True
+    self.read_only("strict")
+    try:
+      said = await self.guarded("lean", self.turn(prompt, thread="checker", budget_sec=budget))
+      data, _ = await self.gate.fetch(own)
+    finally:
+      self.read_only(False)
+      self.reads.paused = False
+      await self.quiet(f"rm -rf {REVIEWER_DIR}")
+      left, _ = await self.gate.fetch(own)
+      if left:
+        await self.session.write_file(own, b"")
+        await self.session.log("lean: the checker's file could not be removed; emptied it")
+    return data, str(said or "")
+
+  async def seal_list(self) -> None:
+    """Has the checker write down what the brief asks for, before any work is done."""
+    log, left = self.session.log, self.session.time_left()
+    why = self.optional(MIN_LIST_LEFT) or await self.over_budget("the checker's list")
+    if why:
+      await log(f"lean: no list, {why}; going on without the audit")
+      return
+    budget = LIST_MAX_SEC if left is None else min(
+        LIST_MAX_SEC, max(LIST_MIN_SEC, left * LIST_SHARE))
+    own = f"{REVIEWER_DIR}/requirements.json"
+    data, said = await self.ask_reader(lean.list_prompt(
+        self.session.instruction, self.reads.sources, REVIEWER_DIR, own, int(budget // 60),
+        self.held), own, budget)
+    # an output kept there may show the list; nobody else has run a command yet
+    await self.quiet(f"rm -rf {SHELL_OUT_DIR}")
+    self.sealed, notes = lean.validate(lean.load(data, said))
+    for note in notes:
+      await log(f"lean: list: {note}"[:300])
+    if not self.sealed:
+      await log("lean: no usable list; going on without the audit")
+      return
+    await log(f"lean: list sealed, {lean.size(self.sealed)}")
+    await self.keep_copy("lean_list.json", self.sealed)
+
+  async def keep_copy(self, name: str, held: Any) -> None:
+    """Puts data in the run's log and, in developer runs, beside the saved draft."""
+    text = json.dumps(held, ensure_ascii=False)
+    for at in range(0, len(text), 15000):
+      await self.session.log(f"lean: {name} from {at}: {text[at : at + 15000]}")
+    if self.save_dir:
+      try:
+        folder = self.draft_folder(self.save_dir)
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text(json.dumps(held, ensure_ascii=False, indent=1),
+                                   encoding="utf-8")
+      except OSError as exc:
+        await self.session.log(f"lean: {name} was not saved ({exc})"[:300])
+
+  async def look_for(self) -> lean.Look:
+    """Looks for the listed files and labels in the delivered files as they are now."""
+    files = await self.listed_files(await self.saved_files())
+    return await asyncio.wait_for(asyncio.to_thread(
+        lean.look, self.sealed, files, bool(self.session.mcp_servers),
+        {posixpath.basename(p).lower() for p in self.reads.sources or {}}), LOOK_SEC)
+
+  async def listed_files(self, files: dict[str, bytes]) -> dict[str, bytes]:
+    """`files` with those that the list names and that exist beside them."""
+    home, files = self.session.workdir or "/", dict(files)
+    for name in {r[k] for rows, k in ((self.sealed["deliverables"], "path"),
+                                      (self.sealed["must_appear"], "file")) for r in rows}:
+      if not lean.match(name, files) and posixpath.splitext(name)[1]:
+        path = posixpath.normpath(posixpath.join(home, name))
+        # a source of the same name is not a delivered file
+        if path not in (self.reads.sources or {}) and not self.temporary(path):
+          data, _ = await self.gate.fetch(path)
+          if data:
+            files[path] = data
+    return files
+
+  async def check_and_repair(self) -> None:
+    """The program checks, the audit, and one turn on what they found."""
+    log = self.session.log
+    problems = await self.file_problems() or []
+    if not (self.deliverables or self.folder or self.names):
+      # the task's text gave code no path; the checker's list may name files that exist
+      self.deliverables = sorted(await self.listed_files({}))
+    before = await self.states(self.deliverables)
+    there = [p for p, state in before.items() if state != "missing"]
+    if not there:
+      await log("lean: no audit, there is no deliverable")
+      return
+    seen = await self.guarded("lean", self.look_for())
+    if seen is None:
+      await log("lean: the program checks failed; going on without them")
+    else:
+      await log(f"lean: program checks: {seen.found} found, {len(seen.missing)} missing,"
+                f" {len(seen.unchecked)} not checked")
+      for n, line in enumerate(seen.lines, 1):
+        await log(f"lean: M{n}: {line}"[:300])
+      for line in seen.unchecked[:20]:
+        await log(f"lean: not checked: {line}"[:300])
+    found = await self.guarded("lean", self.audit(seen or lean.Look(), there)) or []
+    await self.repair_once(found, seen, problems, before, there)
+
+  async def audit(self, seen: lean.Look, there: list[str]) -> list[dict[str, str]] | None:
+    """Has the checker compare the files with its list; None without a report."""
+    log = self.session.log
+    why = self.optional(2 * MIN_TURN_SEC) or await self.over_budget("the audit")
+    if why:
+      self.steps["audit"] = f"not started, {why}"
+      await log(f"lean: no audit, {why}")
+      return None
+    budget = self.share(AUDIT_SHARE)
+    budget = AUDIT_MAX_SEC if budget is None else min(AUDIT_MAX_SEC, budget)
+    own, stamp = f"{REVIEWER_DIR}/defects.json", await self.stamp()
+    await self.keep("audit", there)
+    try:
+      data, said = await self.ask_reader(lean.audit_prompt(
+          self.session.instruction, self.sealed, seen, there, REVIEWER_DIR, own, WORK_DIR,
+          int(budget // 60)), own, budget)
+    finally:
+      if await self.stamp() != stamp:
+        await self.restore("audit", there)
+        await log("lean: a deliverable changed during the audit; put it back")
+    found, dropped = lean.defects(data, said, self.sealed)
+    if found is None:
+      self.steps["audit"] = "no usable report"
+      await log("lean: audit: no usable report")
+      return None
+    self.steps["audit"] = "done"
+    await log(f"lean: audit: {len(found)} defect(s), {len(dropped)} dropped")
+    for d in found:
+      await log(f"lean: {lean.defect_line(d)}")
+    for line in dropped:
+      await log(f"lean: dropped: {line}"[:300])
+    await self.keep_copy("lean_audit.json", found)
+    return found
+
+  async def repair_once(self, found: list[dict[str, str]], seen: lean.Look | None,
+                        problems: list[str], before: dict[str, str], there: list[str]) -> None:
+    """One turn of the agent on the points; undone when a file or a label is lost."""
+    log, misses = self.session.log, seen.lines if seen else []
+    if not found and not misses:
+      why = "nothing was found"
+    elif "REPAIR" not in lean.switches():
+      why = "it is switched off"
+    else:
+      why = self.optional(MIN_TURN_SEC) or await self.over_budget("the repair turn")
+    self.steps["repair"] = f"not sent, {why}" if why else "sent"
+    if why:
+      await log(f"lean: no repair turn, {why}")
+      return
+    path = f"{WORK_DIR}/repair.json"
+    await self.quiet(f"rm -f {path}")
+    await self.keep("lean", there)
+    stamp, message = await self.stamp(), self.session.final_message or ""
+    await log(f"lean: repair turn on {len(found)} defect(s), {len(misses)} miss(es)"
+              f" and {len(problems)} file problem(s)")
+    await self.guarded("lean", self.turn(
+        lean.repair_prompt(found, misses, problems, path), budget_sec=self.share(CLOSE_SHARE)))
+    data, _ = await self.gate.fetch(path)
+    asked = [d["id"] for d in found] + [f"M{n}" for n in range(
+        1, min(len(misses), lean.MAX_SHOWN) + 1)]
+    for name, said in lean.answers(data, asked).items():
+      await log(f"lean: repair {name}: {said}"[:400])
+    await self.file_problems()  # finds the files when only a folder or name is given
+    back = await self.put_back("lean", before, there, message)
+    now = await self.guarded("lean", self.look_for()) if seen else None
+    worse = ""
+    if back:
+      worse = f"{len(back)} file(s) lost or broken"
+    elif seen and now and len(now.missing) > len(seen.missing):
+      worse = f"{len(now.missing)} label(s) or file(s) missing, {len(seen.missing)} before"
+    if worse:
+      await self.restore("lean", there)
+      if message:
+        self.session.final_message = message
+      if self.folder:  # one version of the answer folder, not a mixture
+        for path in [p for p in self.deliverables if p not in there]:
+          await self.quiet(f"rm -f {shlex.quote(path)}")
+      await self.file_problems()
+    changed = "changed" if await self.stamp() != stamp else "unchanged"
+    self.steps["repair"] = "restored" if worse else "kept"
+    await log(f"lean: repair {self.steps['repair']}" + (f", {worse}" if worse else "")
+              + f", files {changed}"
+              + (f", {len(now.missing)} missing now, {len(seen.missing)} before"
+                 if seen and now and not worse else ""))
 
   # The check script (plain3).
 
@@ -1458,7 +1706,7 @@ class Flow:
     self.absent = 0
     if self.folder or self.names:
       self.deliverables = await self.locate()
-      if self.recorded and self.names:
+      if self.paged and self.names:
         misplaced = self.drop_temporary()
       if self.folder and not self.deliverables:
         if self.search_cut:
@@ -1493,7 +1741,7 @@ class Flow:
     else:
       self.absent = 0
       return None
-    if self.recorded and not self.names and not self.folder:
+    if self.paged and not self.names and not self.folder:
       misplaced = await self.find_misplaced(
           [r.item.path for r in results if r.status == "MISSING"])
     return misplaced + missing + [

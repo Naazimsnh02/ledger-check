@@ -30,6 +30,7 @@ from typing import Any
 
 import apps
 import deliverables
+import readonly
 import taskbridge
 
 # Limits on a declaration.
@@ -538,6 +539,8 @@ class GateRelay(taskbridge.Relay):
     # While set, the agent's tools may write in this folder only, and app tools
     # that change something are refused (the reviewer of plain3).
     self.write_only_in = ""
+    # Set beside it for the checker of the lean flow: the shell may only read.
+    self.read_shell = False
 
   def refused(self, route: str, body: bytes) -> bytes | None:
     """The answer to a request that a reviewer may not make, or None."""
@@ -551,6 +554,11 @@ class GateRelay(taskbridge.Relay):
           self.session.workdir or "/", str(asked.get("path") or "")))
       if not path.startswith(self.write_only_in + "/"):
         return json.dumps({"ok": False, "error": why}).encode()
+    if route == "exec" and self.read_shell and isinstance(asked, dict):
+      own = readonly.agent_command(str(asked.get("command") or ""))
+      refusal = readonly.ALLOWED if own is None else readonly.refusal(own)
+      if refusal:
+        return json.dumps({"ok": False, "error": refusal}).encode()
     if route.startswith("mcp/") and isinstance(asked, dict) and (
         asked.get("method") == "tools/call"):
       params = asked.get("params")
